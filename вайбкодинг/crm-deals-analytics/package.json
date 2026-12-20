@@ -1,0 +1,14 @@
+{
+  "name": "crm-deals-analytics",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Bitrix24 CRM deals analytics dashboard",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

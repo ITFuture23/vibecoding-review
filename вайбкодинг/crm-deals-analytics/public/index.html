@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#F7F6F2" />
+    <title>Аналитика сделок CRM</title>
+    <link rel="icon" href="/_gw/icon" />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <div class="ambient" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">
+          <img src="/org-icon.svg" width="54" height="54" alt="АйТи Будущего" />
+        </span>
+        <div class="brand-text">
+          <p class="eyebrow">IT FUTURE · Битрикс24</p>
+          <h1>Аналитика сделок</h1>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="portal-chip" id="portal-chip" title="Подключённый портал">
+          <span class="portal-dot" aria-hidden="true"></span>
+          <span id="portal-name">Портал Битрикс24</span>
+        </div>
+        <button class="refresh-button" id="refresh-button" type="button">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M15.8 8.1a6 6 0 1 0 .1 4.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M15.9 4.7v3.6h-3.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Обновить</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="shell">
+      <section class="filters card" aria-labelledby="filters-title">
+        <div class="filters-head">
+          <div>
+            <p class="section-kicker">Срез данных</p>
+            <h2 id="filters-title">Параметры отчёта</h2>
+          </div>
+          <p class="identity-line" id="identity-line">Данные портала</p>
+        </div>
+
+        <div class="filters-body">
+          <div class="period-group">
+            <span class="field-label">Период</span>
+            <div class="segmented" id="period-presets" role="group" aria-label="Период отчёта">
+              <button type="button" data-preset="today">Сегодня</button>
+              <button type="button" data-preset="7d">7 дней</button>
+              <button type="button" data-preset="30d" class="is-active" aria-pressed="true">30 дней</button>
+              <button type="button" data-preset="custom">Свой</button>
+            </div>
+            <div class="custom-dates" id="custom-dates" hidden>
+              <label class="date-field">
+                <span>С</span>
+                <input type="date" id="date-from" />
+              </label>
+              <span class="date-dash" aria-hidden="true">—</span>
+              <label class="date-field">
+                <span>По</span>
+                <input type="date" id="date-to" />
+              </label>
+            </div>
+          </div>
+
+          <div class="filters-grid">
+            <label class="select-field">
+              <span>Воронка</span>
+              <select id="funnel-select" aria-label="Воронка">
+                <option value="all">Все воронки</option>
+              </select>
+            </label>
+
+            <label class="select-field">
+              <span class="field-label">Ответственный</span>
+              <select id="assigned-select" aria-label="Ответственный">
+                <option value="all">Все доступные</option>
+                <option value="me">Только мои</option>
+              </select>
+            </label>
+
+            <label class="select-field">
+              <span>Последние сделки</span>
+              <select id="limit-select" aria-label="Количество последних сделок">
+                <option value="10">10</option>
+                <option value="15">15</option>
+                <option value="20" selected>20</option>
+              </select>
+            </label>
+          </div>
+
+          <p class="filter-note" id="filter-note">Период считается по дате создания сделки в часовом поясе портала.</p>
+        </div>
+      </section>
+
+      <div class="notice" id="notice" role="status" hidden></div>
+
+      <section class="loading-grid" id="loading" aria-live="polite" aria-label="Загрузка данных">
+        <div class="skeleton-card card">
+          <span class="skeleton skeleton-line short"></span>
+          <span class="skeleton skeleton-number"></span>
+          <span class="skeleton skeleton-line"></span>
+        </div>
+        <div class="skeleton-card card">
+          <span class="skeleton skeleton-line short"></span>
+          <span class="skeleton skeleton-number"></span>
+          <span class="skeleton skeleton-line"></span>
+        </div>
+        <div class="skeleton-card card">
+          <span class="skeleton skeleton-line short"></span>
+          <span class="skeleton skeleton-number"></span>
+          <span class="skeleton skeleton-line"></span>
+        </div>
+        <div class="skeleton-card card skeleton-wide">
+          <span class="skeleton skeleton-line short"></span>
+          <div class="skeleton-bars">
+            <span class="skeleton skeleton-bar"></span>
+            <span class="skeleton skeleton-bar"></span>
+            <span class="skeleton skeleton-bar"></span>
+            <span class="skeleton skeleton-bar"></span>
+          </div>
+        </div>
+        <p class="loading-caption" id="loading-caption">Загружаю данные из Битрикс24…</p>
+      </section>
+
+      <section class="state-card card" id="error-state" hidden>
+        <span class="state-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <path d="M12 8v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="12" cy="16.4" r="1.1" fill="currentColor"/>
+            <path d="M10.3 3.9 2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <div class="state-copy">
+          <h2 id="error-title">Не удалось загрузить данные</h2>
+          <p id="error-message">Попробуйте обновить отчёт.</p>
+          <p class="state-hint" id="error-hint" hidden></p>
+        </div>
+        <button class="primary-button" id="retry-button" type="button">Повторить</button>
+      </section>
+
+      <div id="dashboard" hidden>
+        <section class="kpi-grid" aria-label="Ключевые показатели">
+          <article class="kpi-card card kpi-open">
+            <div class="kpi-topline">
+              <span class="kpi-label">Открытые сделки</span>
+              <span class="kpi-mark" aria-hidden="true">
+                <svg viewBox="0 0 20 20" fill="none">
+                  <path d="M3.5 13.5 8 9l3 3 5.5-5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M13 6.5h3.5V10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+            </div>
+            <div class="kpi-value" id="kpi-open-amount">—</div>
+            <p class="kpi-meta" id="kpi-open-meta">—</p>
+            <div class="currency-strip" id="kpi-open-currencies"></div>
+          </article>
+
+          <article class="kpi-card card kpi-won">
+            <div class="kpi-topline">
+              <span class="kpi-label">Выигранные сделки</span>
+              <span class="kpi-mark kpi-mark-success" aria-hidden="true">
+                <svg viewBox="0 0 20 20" fill="none">
+                  <path d="m4.2 10.4 3.7 3.6 7.9-8.1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+            </div>
+            <div class="kpi-value" id="kpi-won-count">—</div>
+            <p class="kpi-meta" id="kpi-won-meta">—</p>
+            <div class="currency-strip" id="kpi-won-currencies"></div>
+          </article>
+
+          <article class="kpi-card card kpi-avg">
+            <div class="kpi-topline">
+              <span class="kpi-label">Средний чек</span>
+              <span class="kpi-mark kpi-mark-neutral" aria-hidden="true">
+                <svg viewBox="0 0 20 20" fill="none">
+                  <path d="M10 3.2v13.6M13.4 6.2c-.8-1-2-1.5-3.5-1.5-1.9 0-3.2 1-3.2 2.5 0 1.7 1.5 2.2 3.4 2.6 2 .4 3.6.9 3.6 2.7 0 1.6-1.4 2.6-3.6 2.6-1.7 0-3-.6-3.9-1.7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+                </svg>
+              </span>
+            </div>
+            <div class="kpi-value" id="kpi-avg-amount">—</div>
+            <p class="kpi-meta" id="kpi-avg-meta">—</p>
+            <div class="currency-strip" id="kpi-avg-currencies"></div>
+          </article>
+        </section>
+
+        <section class="card funnel-card" aria-labelledby="funnel-title">
+          <div class="card-head">
+            <div>
+              <p class="section-kicker">Движение сделок</p>
+              <h2 id="funnel-title">Воронка по стадиям</h2>
+            </div>
+            <p class="card-meta" id="funnel-meta">—</p>
+          </div>
+          <div class="chart-legend" aria-hidden="true">
+            <span>Стадия</span>
+            <span>Сделки</span>
+            <span>Сумма</span>
+            <span>Доля</span>
+          </div>
+          <div class="funnel-chart" id="funnel-chart"></div>
+          <div class="inline-empty" id="funnel-empty" hidden>
+            <p>За выбранный период сделок нет.</p>
+            <span>Измените период или воронку, чтобы увидеть данные.</span>
+          </div>
+        </section>
+
+        <section class="card deals-card" aria-labelledby="deals-title">
+          <div class="card-head">
+            <div>
+              <p class="section-kicker">Кто и на какой стадии</p>
+              <h2 id="deals-title">Последние сделки</h2>
+            </div>
+            <p class="card-meta" id="deals-meta">—</p>
+          </div>
+          <div class="table-wrap">
+            <table class="deals-table">
+              <thead>
+                <tr>
+                  <th scope="col">Сделка</th>
+                  <th scope="col">Стадия</th>
+                  <th scope="col" class="align-right">Сумма</th>
+                  <th scope="col">Ответственный</th>
+                  <th scope="col">Создана</th>
+                </tr>
+              </thead>
+              <tbody id="deals-body"></tbody>
+            </table>
+          </div>
+          <div class="inline-empty" id="deals-empty" hidden>
+            <p>За выбранный период сделок нет.</p>
+            <span>Попробуйте увеличить период или выбрать другую воронку.</span>
+          </div>
+        </section>
+      </div>
+
+      <footer class="footer">
+        <span id="updated-label">Данные ещё не загружены</span>
+        <span>Источник: CRM Битрикс24</span>
+      </footer>
+    </main>
+
+    <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
