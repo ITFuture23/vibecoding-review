@@ -33,3 +33,23 @@ test("config reports the key as present only with both key and base URL", () => 
   assert.equal(getConfig({ BITRIX_API_KEY: "key" }).keyPresent, false);
   assert.equal(getConfig({ BITRIX_API_BASE_URL: "https://proxy.example/v1" }).keyPresent, false);
 });
+
+test("owner mode is allowed by default and can be disabled explicitly", () => {
+  assert.equal(getConfig({}).allowOwnerMode, true);
+  assert.equal(getConfig({ ALLOW_OWNER_MODE: "true" }).allowOwnerMode, true);
+  assert.equal(getConfig({ ALLOW_OWNER_MODE: "false" }).allowOwnerMode, false);
+  assert.equal(getConfig({ ALLOW_OWNER_MODE: " FALSE " }).allowOwnerMode, false);
+});
+
+test("the per-user app key is trimmed and makes the per-user mode ready", () => {
+  const empty = getConfig({ BITRIX_API_BASE_URL: "https://proxy.example/v1" });
+  assert.equal(empty.vibeAppKey, "");
+  assert.equal(empty.perUserReady, false);
+
+  const full = getConfig({
+    BITRIX_API_BASE_URL: "https://proxy.example/v1",
+    VIBE_APP_KEY: "  vibe_app_example  ",
+  });
+  assert.equal(full.vibeAppKey, "vibe_app_example");
+  assert.equal(full.perUserReady, true);
+});

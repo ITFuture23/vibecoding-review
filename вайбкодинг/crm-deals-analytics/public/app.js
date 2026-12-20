@@ -1,3 +1,15 @@
+import { buildFunnelGroups, defaultCollapsed, portalStageColor } from "./funnel-model.js";
+import {
+  barConclusion,
+  barSeries,
+  lineConclusion,
+  lineSeries,
+  normalizeChartType,
+  normalizeFunnelView,
+  pieConclusion,
+  pieSeries,
+} from "./chart-model.js";
+
 const STAGE_PALETTE = ["#d4af37", "#9a7415", "#2a2e35", "#b8962e", "#6b7280", "#e1bf48", "#7b8190", "#111317"];
 const PERIOD_PRESETS = new Set(["today", "7d", "30d", "custom"]);
 
@@ -20,6 +32,10 @@ const state = {
   categoriesSignature: "",
   employeesSignature: "",
   lastStatus: null,
+  funnelScope: "",
+  collapsedFunnels: new Set(),
+  funnelView: "list",
+  chartType: "bar",
 };
 
 const els = {
@@ -44,7 +60,10 @@ const els = {
   portalChip: document.querySelector("#portal-chip"),
   portalName: document.querySelector("#portal-name"),
   portalDot: document.querySelector(".portal-dot"),
-  identityLine: document.querySelector("#identity-line"),
+  userChip: document.querySelector("#user-chip"),
+  userAvatar: document.querySelector("#user-avatar"),
+  userInitials: document.querySelector("#user-initials"),
+  userName: document.querySelector("#user-name"),
   kpiOpenAmount: document.querySelector("#kpi-open-amount"),
   kpiOpenMeta: document.querySelector("#kpi-open-meta"),
   kpiOpenCurrencies: document.querySelector("#kpi-open-currencies"),
@@ -57,6 +76,13 @@ const els = {
   funnelChart: document.querySelector("#funnel-chart"),
   funnelEmpty: document.querySelector("#funnel-empty"),
   funnelMeta: document.querySelector("#funnel-meta"),
+  funnelViewSwitch: document.querySelector("#funnel-view-switch"),
+  funnelListView: document.querySelector("#funnel-list-view"),
+  funnelChartsView: document.querySelector("#funnel-charts-view"),
+  chartTypeSwitch: document.querySelector("#chart-type-switch"),
+  chartStage: document.querySelector("#chart-stage"),
+  chartConclusion: document.querySelector("#chart-conclusion"),
+  chartConclusionText: document.querySelector("#chart-conclusion-text"),
   dealsBody: document.querySelector("#deals-body"),
   dealsEmpty: document.querySelector("#deals-empty"),
   dealsMeta: document.querySelector("#deals-meta"),
@@ -299,6 +325,14 @@ function showError(payload) {
       title: "Нужна авторизация в Битрикс24",
       hint: "Откройте приложение из меню Битрикс24 или обновите страницу — вход выполняется через вашу учётную запись.",
     },
+    per_user_unavailable: {
+      title: "Доступ от имени сотрудника не настроен",
+      hint: "Сообщите администратору приложения: для работы с правами CRM нужен ключ авторизации приложения.",
+    },
+    owner_only: {
+      title: "Адрес доступен только владельцу ключа",
+      hint: "Откройте приложение из левого меню Битрикс24 — так оно работает от имени вашей учётной записи.",
+    },
     scope_denied: {
       title: "Недостаточно прав приложения",
       hint: "Ключу приложения не хватает доступа к CRM. Обратитесь к администратору портала.",
@@ -497,14 +531,16 @@ function formatSums(sums) {
   return sums.map((row) => formatMoney(row.amount, row.currency)).join(" · ");
 }
 
-function renderBigAmount(container, rows, emptyText = "—") {
+function renderBigAmount(container, rows, emptyText = "—", { showSymbol = true } = {}) {
   clear(container);
   if (!Array.isArray(rows) || rows.length === 0) {
     container.textContent = emptyText;
     return;
   }
   if (rows.length === 1) {
-    container.textContent = formatMoney(rows[0].amount, rows[0].currency);
+    container.textContent = showSymbol
+      ? formatMoney(rows[0].amount, rows[0].currency)
+      : formatNumber(rows[0].amount, toNumber(rows[0].amount) % 1 ? 2 : 0);
     return;
   }
   for (const row of rows.slice(0, 3)) {
@@ -520,6 +556,53 @@ function renderBigAmount(container, rows, emptyText = "—") {
 
 function portalDomain() {
   return String(state.data?.portal?.domain || state.meta?.portalDomain || "").trim();
+}
+
+function portalImageUrl(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return null;
+  if (/^https:\/\//i.test(value)) return value;
+  if (/^http:\/\//i.test(value)) return `https://${value.slice(7)}`;
+  if (/^\/\//.test(value)) return `https:${value}`;
+  const domain = portalDomain();
+  if (!domain) return null;
+  if (value.startsWith("/")) return `https://${domain}${value}`;
+  return null;
+}
+
+function initialsOf(name) {
+  return String(name || "")
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((part) => part.charAt(0).toUpperCase())
+    .join("");
+}
+
+function renderUser(data) {
+  const identity = data?.identity || {};
+  const name = String(identity.name || "").trim();
+  const avatar = portalImageUrl(identity.avatarUrl);
+  if (!name && !avatar) {
+    els.userChip.hidden = true;
+    return;
+  }
+  els.userChip.hidden = false;
+  els.userName.textContent = name || "Пользователь";
+  els.userChip.title = name ? `${name} · Битрикс24` : "Пользователь Битрикс24";
+  els.userInitials.textContent = initialsOf(name);
+  if (avatar) {
+    els.userAvatar.src = avatar;
+    els.userAvatar.hidden = false;
+    els.userInitials.hidden = true;
+    els.userAvatar.onerror = () => {
+      els.userAvatar.hidden = true;
+      els.userInitials.hidden = false;
+    };
+  } else {
+    els.userAvatar.hidden = true;
+    els.userInitials.hidden = false;
+  }
 }
 
 function renderPortalMeta() {
@@ -538,26 +621,7 @@ function visibleStages(data) {
 
 function renderChrome(data) {
   renderPortalMeta();
-  const name = String(data?.identity?.name || "").trim();
-  const access = data?.access || {};
-  const accessLabel =
-    access.mode === "self"
-      ? "только мои сделки"
-      : access.mode === "employee"
-        ? access.assignedName
-          ? `сотрудник: ${access.assignedName}`
-          : "статистика по сотруднику"
-      : access.mode === "portal_acl"
-        ? "доступ по правам портала"
-        : access.mode === "owner_key"
-          ? "локальный доступ владельца"
-          : "права портала";
-  const adminLabel = access.isAdmin === true ? " · администратор" : "";
-  els.identityLine.textContent = name ? `${name} · ${accessLabel}${adminLabel}` : `Доступ: ${accessLabel}`;
-
-  if (data?.period?.rangeLabel) {
-    updateFilterNote(`Период: ${data.period.rangeLabel} · ${data.period.timeZone} · ${accessLabel}`, false);
-  }
+  renderUser(data);
 
   const stages = visibleStages(data);
   const funnels = new Set(stages.map((stage) => stage.categoryId)).size;
@@ -653,7 +717,7 @@ function renderKpi(data) {
     return;
   }
 
-  renderBigAmount(els.kpiAvgAmount, avg.byCurrency, "—");
+  renderBigAmount(els.kpiAvgAmount, avg.byCurrency, "—", { showSymbol: false });
   const dealsInAverage = avg.byCurrency.reduce((sum, row) => sum + toNumber(row.count), 0);
   els.kpiAvgMeta.textContent = `Расчёт по ${formatNumber(dealsInAverage)} ${plural(dealsInAverage, [
     "сделке",
@@ -665,47 +729,76 @@ function renderKpi(data) {
 }
 
 function renderFunnels(data) {
-  clear(els.funnelChart);
   const stages = visibleStages(data);
+  const groups = buildFunnelGroups(stages);
+  const scope = String(data?.filters?.categoryId ?? state.filters.categoryId);
+  if (state.funnelScope !== scope) {
+    state.funnelScope = scope;
+    state.collapsedFunnels = defaultCollapsed(scope, groups.length)
+      ? new Set(groups.map((group) => String(group.categoryId)))
+      : new Set();
+  }
+  renderFunnelList(stages, groups);
+  renderFunnelCharts(groups, data);
+  applyFunnelView();
+}
+
+function renderFunnelList(stages, groups) {
+  clear(els.funnelChart);
   if (stages.length === 0) {
     els.funnelEmpty.hidden = false;
     return;
   }
   els.funnelEmpty.hidden = true;
 
-  const groups = new Map();
-  for (const stage of stages) {
-    if (!groups.has(stage.categoryId)) {
-      groups.set(stage.categoryId, {
-        categoryId: stage.categoryId,
-        categoryName: stage.categoryName,
-        stages: [],
-      });
-    }
-    groups.get(stage.categoryId).stages.push(stage);
-  }
-
   const maxCount = Math.max(1, ...stages.map((stage) => toNumber(stage.count)));
   let colorIndex = 0;
 
-  for (const group of groups.values()) {
+  for (const group of groups) {
+    const groupKey = String(group.categoryId);
+    const collapsed = state.collapsedFunnels.has(groupKey);
     const groupElement = make("div", "funnel-group");
-    const groupCount = group.stages.reduce((sum, stage) => sum + toNumber(stage.count), 0);
-    const head = make("div", "funnel-head");
-    head.append(make("h3", "", group.categoryName || `Воронка ${group.categoryId}`));
-    head.append(
+    const bodyId = `funnel-body-${groupKey.replace(/[^\w-]/g, "-")}`;
+    const head = make("button", "funnel-head");
+    head.type = "button";
+    head.setAttribute("aria-expanded", String(!collapsed));
+    head.setAttribute("aria-controls", bodyId);
+
+    const title = make("span", "funnel-title");
+    title.append(make("span", "funnel-chevron"));
+    title.append(make("span", "funnel-name", group.categoryName));
+    title.append(
       make(
         "span",
-        "",
-        `${formatNumber(groupCount)} ${plural(groupCount, ["сделка", "сделки", "сделок"])} · ${formatNumber(
-          group.stages.length,
-        )} ${plural(group.stages.length, ["стадия", "стадии", "стадий"])}`,
+        "funnel-stages",
+        `${formatNumber(group.stages.length)} ${plural(group.stages.length, ["стадия", "стадии", "стадий"])}`,
       ),
     );
-    groupElement.append(head);
+
+    const activity = make("div", "funnel-activity");
+    activity.append(make("span", "funnel-track"), make("strong", "stage-count", formatNumber(group.count)));
+
+    head.append(
+      title,
+      activity,
+      make("span", "stage-sum", formatSums(group.sums)),
+      make("span", "stage-share", formatPercent(group.share)),
+    );
+
+    const body = make("div", "funnel-body");
+    body.id = bodyId;
+    body.hidden = collapsed;
+
+    head.addEventListener("click", () => {
+      const wasCollapsed = state.collapsedFunnels.has(groupKey);
+      if (wasCollapsed) state.collapsedFunnels.delete(groupKey);
+      else state.collapsedFunnels.add(groupKey);
+      body.hidden = !wasCollapsed;
+      head.setAttribute("aria-expanded", String(wasCollapsed));
+    });
 
     for (const stage of group.stages) {
-      const color = stageColor(stage.stageId, colorIndex);
+      const color = portalStageColor(stage, stageColor(stage.stageId, colorIndex));
       colorIndex += 1;
       const count = toNumber(stage.count);
       const sums = formatSums(stage.sums);
@@ -714,7 +807,6 @@ function renderFunnels(data) {
       row.tabIndex = 0;
       row.dataset.stageName = String(stage.name || stage.stageId);
       row.dataset.categoryName = String(stage.categoryName || "");
-      row.dataset.stageId = String(stage.stageId || "");
       row.dataset.count = String(count);
       row.dataset.sums = sums;
       row.dataset.share = share;
@@ -732,9 +824,6 @@ function renderFunnels(data) {
       dot.style.setProperty("--stage-color", color);
       const titleWrap = make("div", "stage-title-wrap");
       titleWrap.append(make("span", "stage-title", stage.name || stage.stageId));
-      titleWrap.append(
-        make("span", "stage-id", stage.synthetic ? `${stage.stageId} · вне справочника` : stage.stageId),
-      );
       nameWrap.append(dot, titleWrap);
 
       const track = make("div", "stage-bar-track");
@@ -743,17 +832,310 @@ function renderFunnels(data) {
       bar.style.width = count > 0 ? `${Math.max(2, (count / maxCount) * 100)}%` : "0%";
       track.append(bar);
 
-      const numbers = make("div", "stage-numbers");
-      numbers.append(make("strong", "", formatNumber(count)));
-      numbers.append(make("span", "stage-sum", sums));
-      numbers.append(make("span", "stage-share", share));
+      const activity = make("div", "stage-activity");
+      activity.append(track, make("strong", "stage-count", formatNumber(count)));
 
-      row.append(nameWrap, track, numbers);
-      groupElement.append(row);
+      row.append(
+        nameWrap,
+        activity,
+        make("span", "stage-sum", sums),
+        make("span", "stage-share", share),
+      );
+      body.append(row);
     }
 
+    groupElement.append(head, body);
     els.funnelChart.append(groupElement);
   }
+}
+
+function renderFunnelCharts(groups, data) {
+  clear(els.chartStage);
+  const total = groups.reduce((sum, group) => sum + toNumber(group.count), 0);
+  if (groups.length === 0 || total === 0) {
+    const empty = make("div", "inline-empty chart-empty");
+    empty.append(make("p", "", "За выбранный период сделок нет."));
+    empty.append(make("span", "", "Измените период или воронку, чтобы увидеть данные."));
+    els.chartStage.append(empty);
+    els.chartConclusion.hidden = true;
+    els.chartConclusionText.textContent = "";
+    setActive(els.chartTypeSwitch, "chartType", state.chartType);
+    return;
+  }
+
+  let chart;
+  let conclusion;
+  if (state.chartType === "line") {
+    chart = renderLineChart(data?.timeline);
+    conclusion = lineConclusion(data?.timeline);
+  } else if (state.chartType === "pie") {
+    chart = renderPieChart(groups);
+    conclusion = pieConclusion(groups);
+  } else {
+    chart = renderBarChart(groups);
+    conclusion = barConclusion(groups);
+  }
+  els.chartStage.append(chart);
+  els.chartConclusion.hidden = false;
+  els.chartConclusionText.textContent = conclusion;
+  setActive(els.chartTypeSwitch, "chartType", state.chartType);
+}
+
+function svgNode(tag, attrs = {}, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function formatShortDate(date) {
+  return `${date.slice(8, 10)}.${date.slice(5, 7)}`;
+}
+
+function wrapLabel(value, limit = 14) {
+  const words = String(value || "").split(/\s+/).filter(Boolean);
+  const lines = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length > limit && current) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) lines.push(current);
+  return lines.length > 0 ? lines.slice(0, 2) : [""];
+}
+
+function renderBarChart(groups) {
+  const rows = barSeries(groups);
+  const width = 720;
+  const height = 300;
+  const margin = { top: 24, right: 16, bottom: 88, left: 44 };
+  const plotW = width - margin.left - margin.right;
+  const plotH = height - margin.top - margin.bottom;
+  const max = Math.max(1, ...rows.map((row) => row.value));
+  const nice = Math.max(1, Math.ceil(max / 5) * 5);
+  const svg = svgNode("svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "Столбчатая диаграмма: число сделок по воронкам",
+  });
+  svg.append(svgNode("title", {}, "Число сделок по воронкам"));
+
+  for (const ratio of [0, 0.25, 0.5, 0.75, 1]) {
+    const y = margin.top + plotH - plotH * ratio;
+    svg.append(svgNode("line", { x1: margin.left, y1: y, x2: width - margin.right, y2: y, class: "chart-grid-line" }));
+    svg.append(
+      svgNode(
+        "text",
+        { x: margin.left - 8, y: y + 3, class: "chart-axis-label", "text-anchor": "end" },
+        formatNumber(Math.round(nice * ratio)),
+      ),
+    );
+  }
+
+  const slot = plotW / Math.max(1, rows.length);
+  const barW = Math.min(54, slot * 0.58);
+  for (const [index, row] of rows.entries()) {
+    const x = margin.left + slot * index + (slot - barW) / 2;
+    const barH = (row.value / nice) * plotH;
+    const y = margin.top + plotH - barH;
+    const bar = svgNode("rect", { x, y, width: barW, height: Math.max(barH, 0), rx: 6, fill: row.color, class: "chart-bar" });
+    bar.append(svgNode("title", {}, `${row.label}: ${formatNumber(row.value)}`));
+    svg.append(bar);
+    if (row.value > 0) {
+      svg.append(
+        svgNode(
+          "text",
+          { x: x + barW / 2, y: y - 7, class: "chart-bar-value", "text-anchor": "middle" },
+          formatNumber(row.value),
+        ),
+      );
+    }
+    wrapLabel(row.label).forEach((line, lineIndex) => {
+      svg.append(
+        svgNode(
+          "text",
+          {
+            x: x + barW / 2,
+            y: margin.top + plotH + 18 + lineIndex * 13,
+            class: "chart-category-label",
+            "text-anchor": "middle",
+          },
+          line,
+        ),
+      );
+    });
+  }
+  return svg;
+}
+
+function renderLineChart(timeline) {
+  const points = lineSeries(timeline);
+  if (points.length === 0) {
+    return make("div", "inline-empty chart-empty", "Данные по дням не загружены.");
+  }
+
+  const width = 720;
+  const height = 300;
+  const margin = { top: 24, right: 16, bottom: 52, left: 44 };
+  const plotW = width - margin.left - margin.right;
+  const plotH = height - margin.top - margin.bottom;
+  const max = Math.max(1, ...points.map((point) => point.value));
+  const nice = Math.max(1, Math.ceil(max / 5) * 5);
+  const svg = svgNode("svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "Линейная диаграмма: динамика числа сделок по дням",
+  });
+  svg.append(svgNode("title", {}, "Динамика числа сделок по дням"));
+
+  for (const ratio of [0, 0.25, 0.5, 0.75, 1]) {
+    const y = margin.top + plotH - plotH * ratio;
+    svg.append(svgNode("line", { x1: margin.left, y1: y, x2: width - margin.right, y2: y, class: "chart-grid-line" }));
+    svg.append(
+      svgNode(
+        "text",
+        { x: margin.left - 8, y: y + 3, class: "chart-axis-label", "text-anchor": "end" },
+        formatNumber(Math.round(nice * ratio)),
+      ),
+    );
+  }
+
+  const x = (index) => margin.left + (points.length === 1 ? plotW / 2 : (index / (points.length - 1)) * plotW);
+  const y = (value) => margin.top + plotH - (value / nice) * plotH;
+  const line = points.map((point, index) => `${index === 0 ? "M" : "L"} ${x(index).toFixed(1)} ${y(point.value).toFixed(1)}`).join(" ");
+  const baseline = (margin.top + plotH).toFixed(1);
+  const area = [
+    `M ${x(0).toFixed(1)} ${baseline}`,
+    ...points.map((point, index) => `L ${x(index).toFixed(1)} ${y(point.value).toFixed(1)}`),
+    `L ${x(points.length - 1).toFixed(1)} ${baseline}`,
+    "Z",
+  ].join(" ");
+  svg.append(svgNode("path", { d: area, class: "chart-area" }));
+  svg.append(svgNode("path", { d: line, class: "chart-line" }));
+
+  for (const [index, point] of points.entries()) {
+    const dot = svgNode("circle", { cx: x(index), cy: y(point.value), r: 2.6, class: "chart-dot" });
+    dot.append(svgNode("title", {}, `${formatShortDate(point.date)}: ${formatNumber(point.value)}`));
+    svg.append(dot);
+  }
+
+  const tickCount = Math.min(6, points.length);
+  const tickIndexes = new Set();
+  for (let index = 0; index < tickCount; index += 1) {
+    tickIndexes.add(Math.round((index / Math.max(1, tickCount - 1)) * (points.length - 1)));
+  }
+  for (const index of tickIndexes) {
+    svg.append(
+      svgNode(
+        "text",
+        { x: x(index), y: margin.top + plotH + 20, class: "chart-axis-label", "text-anchor": "middle" },
+        formatShortDate(points[index].date),
+      ),
+    );
+  }
+  return svg;
+}
+
+function polarPoint(cx, cy, radius, angleDegrees) {
+  const radians = (angleDegrees * Math.PI) / 180;
+  return { x: cx + radius * Math.cos(radians), y: cy + radius * Math.sin(radians) };
+}
+
+function describeDonutSlice(cx, cy, radius, inner, startAngle, endAngle) {
+  const startOuter = polarPoint(cx, cy, radius, startAngle);
+  const endOuter = polarPoint(cx, cy, radius, endAngle);
+  const startInner = polarPoint(cx, cy, inner, endAngle);
+  const endInner = polarPoint(cx, cy, inner, startAngle);
+  const largeArc = endAngle - startAngle > 180 ? 1 : 0;
+  return [
+    `M ${startOuter.x.toFixed(2)} ${startOuter.y.toFixed(2)}`,
+    `A ${radius} ${radius} 0 ${largeArc} 1 ${endOuter.x.toFixed(2)} ${endOuter.y.toFixed(2)}`,
+    `L ${startInner.x.toFixed(2)} ${startInner.y.toFixed(2)}`,
+    `A ${inner} ${inner} 0 ${largeArc} 0 ${endInner.x.toFixed(2)} ${endInner.y.toFixed(2)}`,
+    "Z",
+  ].join(" ");
+}
+
+function renderPieChart(groups) {
+  const { total, slices } = pieSeries(groups);
+  const width = 360;
+  const height = 320;
+  const cx = 160;
+  const cy = 160;
+  const radius = 118;
+  const inner = 66;
+  const svg = svgNode("svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "Круговая диаграмма: доли воронок в общем числе сделок",
+  });
+  svg.append(svgNode("title", {}, "Доли воронок"));
+
+  let angle = -90;
+  for (const slice of slices) {
+    if (slice.value <= 0) continue;
+    const end = angle + (slice.value / total) * 360;
+    const segment = svgNode("path", {
+      d: describeDonutSlice(cx, cy, radius, inner, angle, end),
+      fill: slice.color,
+      class: "chart-pie-slice",
+    });
+    segment.append(svgNode("title", {}, `${slice.label}: ${formatPercent(slice.share)} (${formatNumber(slice.value)})`));
+    svg.append(segment);
+    angle = end;
+  }
+
+  svg.append(svgNode("text", { x: cx, y: cy - 2, class: "chart-pie-total", "text-anchor": "middle" }, formatNumber(total)));
+  svg.append(
+    svgNode(
+      "text",
+      { x: cx, y: cy + 18, class: "chart-pie-caption", "text-anchor": "middle" },
+      plural(total, ["сделка", "сделки", "сделок"]),
+    ),
+  );
+
+  const wrap = make("div", "chart-pie-wrap");
+  wrap.append(svg);
+  const legend = make("ul", "chart-legend-list");
+  for (const slice of slices) {
+    const item = make("li", "chart-legend-item");
+    const dot = make("span", "chart-legend-dot");
+    dot.style.background = slice.color;
+    const copy = make("div", "chart-legend-copy");
+    copy.append(make("span", "chart-legend-name", slice.label));
+    copy.append(make("span", "chart-legend-value", `${formatNumber(slice.value)} · ${formatPercent(slice.share)}`));
+    item.append(dot, copy);
+    legend.append(item);
+  }
+  wrap.append(legend);
+  return wrap;
+}
+
+function applyFunnelView() {
+  state.funnelView = normalizeFunnelView(state.funnelView);
+  const charts = state.funnelView === "charts";
+  els.funnelListView.hidden = charts;
+  els.funnelChartsView.hidden = !charts;
+  for (const button of els.funnelViewSwitch.querySelectorAll("button[data-funnel-view]")) {
+    const active = button.dataset.funnelView === state.funnelView;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-selected", String(active));
+    button.tabIndex = active ? 0 : -1;
+  }
+  setActive(els.chartTypeSwitch, "chartType", state.chartType);
+}
+
+function setChartType(value) {
+  state.chartType = normalizeChartType(value);
+  setActive(els.chartTypeSwitch, "chartType", state.chartType);
+  if (!state.data) return;
+  const stages = visibleStages(state.data);
+  renderFunnelCharts(buildFunnelGroups(stages), state.data);
 }
 
 function dealUrl(deal) {
@@ -811,12 +1193,13 @@ function renderDeals(data) {
     const stageCell = make("td");
     const stageWrap = make("div", "deal-stage");
     const dot = make("span", "stage-dot");
-    dot.style.setProperty("--stage-color", stageColor(deal.stageId, deal.categoryId));
+    dot.style.setProperty(
+      "--stage-color",
+      portalStageColor({ color: deal.stageColor, stageId: deal.stageId }, stageColor(deal.stageId, deal.categoryId)),
+    );
     const stageText = make("div", "deal-stage-text");
     stageText.append(make("span", "deal-stage-name", deal.stageName || deal.stageId));
-    stageText.append(
-      make("span", "deal-funnel", `${deal.categoryName || `Воронка ${deal.categoryId}`} · ${deal.stageId}`),
-    );
+    stageText.append(make("span", "deal-funnel", deal.categoryName || `Воронка ${deal.categoryId}`));
     stageWrap.append(dot, stageText);
     stageCell.append(stageWrap);
     row.append(stageCell);
@@ -885,7 +1268,6 @@ function renderAll(data) {
 function showTooltip(row) {
   const title = row.dataset.stageName || "Стадия";
   const category = row.dataset.categoryName || "";
-  const stageId = row.dataset.stageId || "";
   const count = row.dataset.count || "0";
   const sums = row.dataset.sums || "0";
   const share = row.dataset.share || "0%";
@@ -895,7 +1277,6 @@ function showTooltip(row) {
   if (category) els.tooltip.append(make("span", "", category));
   els.tooltip.append(make("span", "", `Сделок: ${count} · Доля: ${share}`));
   els.tooltip.append(make("span", "", `Сумма: ${sums}`));
-  if (stageId) els.tooltip.append(make("span", "", `Стадия: ${stageId}`));
   els.tooltip.hidden = false;
 
   const rect = row.getBoundingClientRect();
@@ -962,6 +1343,19 @@ function bindEvents() {
   els.funnelSelect.addEventListener("change", applyFilters);
   els.limitSelect.addEventListener("change", applyFilters);
 
+  els.funnelViewSwitch.addEventListener("click", (event) => {
+    const button = event.target.closest?.("button[data-funnel-view]");
+    if (!button) return;
+    state.funnelView = normalizeFunnelView(button.dataset.funnelView);
+    applyFunnelView();
+  });
+
+  els.chartTypeSwitch.addEventListener("click", (event) => {
+    const button = event.target.closest?.("button[data-chart-type]");
+    if (!button) return;
+    setChartType(button.dataset.chartType);
+  });
+
   const datesChanged = debounce(applyFilters, 250);
   els.dateFrom.addEventListener("change", datesChanged);
   els.dateTo.addEventListener("change", datesChanged);
@@ -1010,6 +1404,7 @@ function init() {
   setActive(els.periodPresets, "preset", "30d");
   els.assignedSelect.value = "all";
   bindEvents();
+  applyFunnelView();
   defaultFilterNote();
   loadMeta();
   loadAnalytics();

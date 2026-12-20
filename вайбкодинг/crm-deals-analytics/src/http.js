@@ -25,13 +25,16 @@ function frameAncestors(portalDomain) {
 }
 
 export function applySecurityHeaders(res, { portalDomain = "" } = {}) {
+  const domain = String(portalDomain || "").trim();
+  const imgSources = ["'self'", "data:"];
+  if (domain) imgSources.push(`https://${domain}`);
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("Permissions-Policy", "geolocation=(), microphone=(), camera=()");
   res.setHeader("Strict-Transport-Security", "max-age=31536000");
   res.setHeader(
     "Content-Security-Policy",
-    `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors ${frameAncestors(portalDomain)}; base-uri 'self'; form-action 'self'`,
+    `default-src 'self'; script-src 'self'; style-src 'self'; img-src ${imgSources.join(" ")}; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors ${frameAncestors(domain)}; base-uri 'self'; form-action 'self'`,
   );
 }
 

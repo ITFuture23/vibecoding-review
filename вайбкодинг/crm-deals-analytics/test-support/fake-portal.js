@@ -143,9 +143,18 @@ function inCreatedRange(dealRow, filter) {
   return true;
 }
 
-export function createFakePortal({ apiKey = "test-key" } = {}) {
+export function createFakePortal({ apiKey = "test-key", appKey = null } = {}) {
   const server = http.createServer(async (req, res) => {
-    if (req.headers["x-api-key"] !== apiKey) {
+    const presentedKey = String(req.headers["x-api-key"] || "");
+    const profile = authProfile(req);
+    if (profile) {
+      if (!appKey || presentedKey !== appKey) {
+        json(res, 403, {
+          error: { code: "SESSION_APP_MISMATCH", message: "x-api-key is not the key of the session app" },
+        });
+        return;
+      }
+    } else if (presentedKey !== apiKey) {
       json(res, 401, { error: { code: "INVALID_API_KEY", message: "bad key" } });
       return;
     }

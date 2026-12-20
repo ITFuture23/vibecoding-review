@@ -29,6 +29,41 @@ function adminFlag(...values) {
   return null;
 }
 
+function displayName(user) {
+  return [user?.name, user?.lastName, user?.secondName]
+    .filter((part) => typeof part === "string" && part.trim())
+    .map((part) => part.trim())
+    .join(" ");
+}
+
+function avatarOf(user) {
+  if (!user || typeof user !== "object") return null;
+  const candidates = [
+    user.personalPhoto,
+    user.personalPhotoUrl,
+    user.avatar,
+    user.avatarUrl,
+    user.photo,
+    user.photoUrl,
+    user.ufFace,
+  ];
+  for (const candidate of candidates) {
+    const value =
+      typeof candidate === "string"
+        ? candidate
+        : candidate && typeof candidate === "object"
+          ? candidate.url || candidate.src || candidate.downloadUrl || candidate.value
+          : "";
+    const raw = typeof value === "string" ? value.trim() : "";
+    if (!raw) continue;
+    if (/^https:\/\//i.test(raw)) return raw;
+    if (/^http:\/\//i.test(raw)) return `https://${raw.slice(7)}`;
+    if (/^\/\//.test(raw)) return `https:${raw}`;
+    if (raw.startsWith("/")) return raw;
+  }
+  return null;
+}
+
 function sortCategories(categories) {
   return [...categories].sort(
     (left, right) => Number(left.sort ?? left.id) - Number(right.sort ?? right.id) || Number(left.id) - Number(right.id),
@@ -100,11 +135,13 @@ export function createAnalyticsService({
 
   const entries = new Map();
   const identities = new Map();
-  let dictionaries = null;
-  let usersCache = null;
+  const dictionaries = new Map();
+  const usersCache = new Map();
 
   function visitorKey(visitor) {
-    return visitor?.authorization ? `token:${hashToken(visitor.authorization)}` : "owner";
+    return visitor?.authorization
+      ? `token:${hashToken(visitor.authorization)}`
+      : `owner:${String(visitor?.userId || "anon")}`;
   }
 
   function clientFor(visitor) {
@@ -138,8 +175,9 @@ export function createAnalyticsService({
       identity = {
         userId: Number(rawId),
         name:
-          [profile?.name, profile?.lastName].filter(Boolean).join(" ").trim() ||
+          displayName(profile) ||
           String(current.name || current.fullName || visitor.name || "").trim(),
+        avatarUrl: avatarOf(profile) || avatarOf(current),
         timeZone: normalizeTimeZone(profile?.timeZone || current.timeZone || visitor.timeZone || "Europe/Moscow"),
         mode: "visitor",
         isAdmin: adminFlag(profile?.isAdmin, current?.isAdmin, current?.admin),
@@ -152,7 +190,8 @@ export function createAnalyticsService({
       }
       identity = {
         userId,
-        name: [me?.name, me?.lastName].filter(Boolean).join(" ").trim(),
+        name: displayName(me),
+        avatarUrl: avatarOf(me),
         timeZone: normalizeTimeZone(me?.timeZone || "Europe/Moscow"),
         mode: "owner",
         isAdmin: adminFlag(me?.isAdmin, me?.admin),
@@ -163,9 +202,10 @@ export function createAnalyticsService({
     return identity;
   }
 
-  async function getDictionaries(client) {
-    if (dictionaries && now().getTime() - dictionaries.at < dictionariesTtlMs) {
-      return dictionaries.value;
+  async function getDictionaries(client, cacheKey) {
+    const cached = dictionaries.get(cacheKey);
+    if (cached && now().getTime() - cached.at < dictionariesTtlMs) {
+      return cached.value;
     }
 
     try {
@@ -194,22 +234,29 @@ export function createAnalyticsService({
       }
 
       const value = { categories, statusesByCategory, stages, warnings };
-      dictionaries = { at: now().getTime(), value };
+      dictionaries.set(cacheKey, { at: now().getTime(), value });
+      if (dictionaries.size > 40) {
+        const oldest = [...dictionaries.entries()]
+          .sort((left, right) => left[1].at - right[1].at)
+          .slice(0, dictionaries.size - 40);
+        for (const [key] of oldest) dictionaries.delete(key);
+      }
       return value;
     } catch (error) {
-      if (dictionaries) {
+      if (cached) {
         return {
-          ...dictionaries.value,
-          warnings: [...dictionaries.value.warnings, failureText(error)],
+          ...cached.value,
+          warnings: [...cached.value.warnings, failureText(error)],
         };
       }
       throw error;
     }
   }
 
-  async function getUsers(client) {
-    if (usersCache && now().getTime() - usersCache.at < usersTtlMs) {
-      return usersCache.value;
+  async function getUsers(client, cacheKey) {
+    const cached = usersCache.get(cacheKey);
+    if (cached && now().getTime() - cached.at < usersTtlMs) {
+      return cached.value;
     }
 
     try {
@@ -220,20 +267,31 @@ export function createAnalyticsService({
         if (Number.isInteger(id) && id > 0) map.set(id, user);
       }
       const value = { map, warning: null };
-      usersCache = { at: now().getTime(), value };
+      usersCache.set(cacheKey, { at: now().getTime(), value });
+      if (usersCache.size > 40) {
+        const oldest = [...usersCache.entries()]
+          .sort((left, right) => left[1].at - right[1].at)
+          .slice(0, usersCache.size - 40);
+        for (const [key] of oldest) usersCache.delete(key);
+      }
       return value;
     } catch (error) {
-      if (usersCache) {
-        return { ...usersCache.value, warning: failureText(error) };
+      if (cached) {
+        return { ...cached.value, warning: failureText(error) };
       }
       return { map: new Map(), warning: failureText(error) };
     }
   }
 
-  async function resolveUsers(client, ids) {
-    const base = await getUsers(client);
-    const map = new Map(base.map);
-    const missing = [...new Set(ids.map(Number).filter((id) => Number.isInteger(id) && id > 0 && !map.has(id)))].slice(0, 20);
+  async function resolveUsers(client, ids, cacheKey) {
+    const base = await getUsers(client, cacheKey);
+    const wanted = [...new Set(ids.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+    const map = new Map();
+    for (const id of wanted) {
+      const user = base.map.get(id) || base.map.get(String(id));
+      if (user) map.set(id, user);
+    }
+    const missing = wanted.filter((id) => !map.has(id)).slice(0, 20);
 
     for (const userId of missing) {
       try {
@@ -249,8 +307,14 @@ export function createAnalyticsService({
 
   async function build(entry, { client, visitor, filters }) {
     const identity = await getIdentity(client, visitor);
+    if (!visitor?.authorization && identity.mode === "owner") {
+      const rawVisitorId = String(visitor?.userId || "").trim();
+      if (rawVisitorId && (!/^\d+$/.test(rawVisitorId) || Number(rawVisitorId) !== identity.userId)) {
+        throw new PortalError("owner_only", "owner direct access is restricted to the key owner");
+      }
+    }
     const period = resolvePeriod(filters, now(), identity.timeZone);
-    const dictionary = await getDictionaries(client);
+    const dictionary = await getDictionaries(client, visitorKey(visitor));
 
     const dealFilter = {
       createdAt: { $gte: period.fromIso, $lt: period.toIso },
@@ -261,7 +325,7 @@ export function createAnalyticsService({
 
     const dealsResult = await client.fetchAllDeals(dealFilter, { maxRecords: maxDeals });
     const assignedIds = dealsResult.deals.map((deal) => Number(deal?.assignedById)).filter((id) => id > 0);
-    const resolvedUsers = await resolveUsers(client, assignedIds);
+    const resolvedUsers = await resolveUsers(client, assignedIds, visitorKey(visitor));
 
     const analytics = aggregateDeals({
       deals: dealsResult.deals,
@@ -306,6 +370,7 @@ export function createAnalyticsService({
       identity: {
         id: identity.userId,
         name: identity.name,
+        avatarUrl: identity.avatarUrl || null,
         timeZone: identity.timeZone,
         mode: identity.mode,
         isAdmin: identity.isAdmin,
@@ -516,8 +581,8 @@ export function createAnalyticsService({
     clearCaches() {
       entries.clear();
       identities.clear();
-      dictionaries = null;
-      usersCache = null;
+      dictionaries.clear();
+      usersCache.clear();
     },
   };
 }

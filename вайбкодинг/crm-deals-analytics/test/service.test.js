@@ -104,7 +104,13 @@ function createFakeClient({ failDeals = false, timeZone = "Europe/Moscow", visit
     },
     async fetchUsersMe() {
       calls.usersMe += 1;
-      return { id: 42, name: "Давид", lastName: "Колесников", timeZone };
+      return {
+        id: 42,
+        name: "Давид",
+        lastName: "Колесников",
+        timeZone,
+        personalPhoto: "https://b24.example/upload/avatar.jpg",
+      };
     },
     async fetchCategories() {
       calls.categories += 1;
@@ -184,6 +190,7 @@ test("the first request is 202, then the snapshot is served with live analytics"
   assert.equal(second.body.portal.domain, "b24.example");
   assert.equal(second.body.meta.building, false);
   assert.match(second.body.period.fromIso, /\+03:00$/);
+  assert.equal(second.body.identity.avatarUrl, "https://b24.example/upload/avatar.jpg");
   assert.equal(fake.calls.me, 1);
   assert.deepEqual(fake.calls.stages, [0, 7]);
 });
@@ -389,4 +396,49 @@ test("visitor identity is cached per token and expires after ten minutes", async
   nowValue = new Date("2026-12-07T09:45:00.000Z");
   await service.getAnalytics({ filters: { preset: "today" }, visitor, force: true }).done;
   assert.equal(fake.calls.me, 2);
+});
+
+test("funnel dictionaries are cached per visitor and never leak across employees", async () => {
+  const fake = createFakeClient();
+  const service = createAnalyticsService({
+    clientFactory: (current) => ({
+      ...fake.client,
+      async fetchCategories() {
+        const name = current.authorization === "Bearer token-a" ? "Воронка A" : "Воронка B";
+        return [{ id: current.authorization === "Bearer token-a" ? 0 : 7, name, sort: 0 }];
+      },
+      async fetchStages(categoryId) {
+        return [{ statusId: `S${categoryId}`, name: `Этап ${categoryId}`, sort: 10, semantics: null, color: "#111111" }];
+      },
+    }),
+    config: { keyPresent: true, portalDomain: "b24.example", dictionariesTtlMs: 600_000 },
+    now: () => nowValue,
+  });
+
+  const visitorA = { authorization: "Bearer token-a", userId: "42" };
+  const visitorB = { authorization: "Bearer token-b", userId: "7" };
+
+  await service.getAnalytics({ filters: { preset: "today" }, visitor: visitorA }).done;
+  await service.getAnalytics({ filters: { preset: "today" }, visitor: visitorB }).done;
+
+  const snapshotA = service.getAnalytics({ filters: { preset: "today" }, visitor: visitorA });
+  const snapshotB = service.getAnalytics({ filters: { preset: "today" }, visitor: visitorB });
+
+  assert.equal(snapshotA.body.categories[0].name, "Воронка A");
+  assert.equal(snapshotB.body.categories[0].name, "Воронка B");
+});
+
+test("owner mode rejects a direct request from another employee before reading deals", async () => {
+  const fake = createFakeClient();
+  const service = makeService(fake);
+  const colleague = { userId: "7", name: "Коллега" };
+
+  const first = service.getAnalytics({ filters: { preset: "today" }, visitor: colleague });
+  assert.equal(first.status, 202);
+  await first.done;
+
+  const failed = service.getAnalytics({ filters: { preset: "today" }, visitor: colleague });
+  assert.equal(failed.status, 403);
+  assert.equal(failed.body.kind, "owner_only");
+  assert.equal(fake.calls.deals, 0);
 });

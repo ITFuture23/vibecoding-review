@@ -195,6 +195,27 @@ test("stage shares are calculated from the whole filtered selection", () => {
   assert.equal(result.stages.find((stage) => stage.stageId === "EMPTY").share, 0);
 });
 
+test("timeline counts deals per local day and fills days without deals", () => {
+  const result = aggregateDeals({
+    deals: [
+      deal({ id: 1, createdAt: "2026-12-01T10:00:00.000Z" }),
+      deal({ id: 2, createdAt: "2026-12-01T21:30:00.000Z" }),
+      deal({ id: 3, createdAt: "2026-12-03T10:00:00.000Z" }),
+    ],
+    stages,
+    categories,
+    period,
+    recentLimit: 20,
+    usersById: new Map(),
+  });
+
+  assert.deepEqual(
+    result.timeline.map((point) => point.date),
+    ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07"],
+  );
+  assert.deepEqual(result.timeline.map((point) => point.count), [1, 1, 1, 0, 0, 0, 0]);
+});
+
 test("recent deals are sorted by creation date, limited and keep unknown users safe", () => {
   const result = aggregateDeals({
     deals: [

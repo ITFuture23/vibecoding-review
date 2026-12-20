@@ -107,14 +107,16 @@ function resolveVisitor(req) {
 
 export function createDefaultService(config) {
   return createAnalyticsService({
-    clientFactory: (visitor) =>
-      createPortalClient({
+    clientFactory: (visitor = {}) => {
+      const perUser = Boolean(visitor.authorization && config.vibeAppKey);
+      return createPortalClient({
         baseUrl: config.baseUrl,
-        apiKey: config.apiKey,
-        authorization: visitor.authorization,
+        apiKey: perUser ? config.vibeAppKey : config.apiKey,
+        authorization: perUser ? visitor.authorization : "",
         timeoutMs: config.portalTimeoutMs,
         logger: console,
-      }),
+      });
+    },
     config: {
       keyPresent: config.keyPresent,
       portalDomain: config.portalDomain,
@@ -157,6 +159,7 @@ export function createAppServer({ service, config, publicDir = path.join(__dirna
             baseConfigured: Boolean(config.baseUrl),
             authRequired: config.allowOwnerMode === false,
             authenticated: Boolean(visitor.authorization),
+            perUserReady: Boolean(config.vibeAppKey),
             version: APP_VERSION,
           });
           return;
@@ -172,6 +175,7 @@ export function createAppServer({ service, config, publicDir = path.join(__dirna
               required: config.allowOwnerMode === false,
               authenticated: Boolean(visitor.authorization),
               userId: /^\d+$/.test(String(visitor.userId || "")) ? Number(visitor.userId) : null,
+              perUserReady: Boolean(config.vibeAppKey),
             },
             version: APP_VERSION,
           });
@@ -185,6 +189,16 @@ export function createAppServer({ service, config, publicDir = path.join(__dirna
               error: failureText({ kind: "no_key" }),
               kind: "no_key",
               code: null,
+              meta: null,
+            });
+            return;
+          }
+
+          if (visitor.authorization && !config.vibeAppKey) {
+            sendJson(res, HTTP_BY_KIND.per_user_unavailable, {
+              error: failureText({ kind: "per_user_unavailable" }),
+              kind: "per_user_unavailable",
+              code: "VIBE_APP_KEY_MISSING",
               meta: null,
             });
             return;
@@ -249,6 +263,11 @@ async function main() {
       : `NO portal key: ${
           envFile ? `${envFile} has no BITRIX_API_KEY` : "no .env found and none in the environment"
         } — /api/* will report the missing key until it appears`,
+  );
+  console.log(
+    config.vibeAppKey
+      ? "per-user portal access: configured (VIBE_APP_KEY is set)"
+      : "per-user portal access: NOT configured — set VIBE_APP_KEY to read the portal as the signed-in employee",
   );
 
   const service = createDefaultService(config);

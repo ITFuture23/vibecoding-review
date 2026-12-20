@@ -1,3 +1,5 @@
+import { addDays, todayInZone } from "./time.js";
+
 const DEFAULT_CATEGORY_NAME = "Основная воронка";
 const UNKNOWN_USER = "Пользователь не найден";
 const NO_ASSIGNEE = "Не назначен";
@@ -122,6 +124,33 @@ function currencyArray(map) {
   return [...map.entries()]
     .map(([currency, amount]) => ({ currency, amount: round(amount, 2) }))
     .sort((left, right) => left.currency.localeCompare(right.currency, "ru"));
+}
+
+function buildTimeline(deals, period) {
+  const fromDate = period?.fromDate;
+  const toDate = period?.toDate;
+  if (typeof fromDate !== "string" || typeof toDate !== "string") return [];
+
+  const timeZone = period?.timeZone || "Europe/Moscow";
+  const counts = new Map();
+  for (const deal of Array.isArray(deals) ? deals : []) {
+    const createdAt = deal?.createdAt;
+    if (!createdAt) continue;
+    const date = new Date(createdAt);
+    if (Number.isNaN(date.getTime())) continue;
+    const day = todayInZone(date, timeZone);
+    counts.set(day, (counts.get(day) || 0) + 1);
+  }
+
+  const timeline = [];
+  let cursor = fromDate;
+  let guard = 0;
+  while (cursor <= toDate && guard < 3700) {
+    timeline.push({ date: cursor, count: counts.get(cursor) || 0 });
+    cursor = addDays(cursor, 1);
+    guard += 1;
+  }
+  return timeline;
 }
 
 function userFrom(usersById, userId) {
@@ -276,6 +305,7 @@ export function aggregateDeals({ deals, stages, categories, period, recentLimit 
     },
     stages: stageRows,
     recentDeals,
+    timeline: buildTimeline(dealList, period),
     totals: {
       count: totalCount,
       stages: stageRows.length,

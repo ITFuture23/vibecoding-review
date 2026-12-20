@@ -60,14 +60,25 @@ export function normalizeTimeZone(timeZone) {
   return "Europe/Moscow";
 }
 
-export function todayInZone(now, timeZone) {
+const zonedDateFormatters = new Map();
+
+function zonedDateFormatter(timeZone) {
   const zone = normalizeTimeZone(timeZone);
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: zone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(now);
+  let formatter = zonedDateFormatters.get(zone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: zone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+    zonedDateFormatters.set(zone, formatter);
+  }
+  return formatter;
+}
+
+export function todayInZone(now, timeZone) {
+  const parts = zonedDateFormatter(timeZone).formatToParts(now);
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 }

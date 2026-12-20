@@ -52,19 +52,26 @@ export function getConfig(env = process.env) {
   const apiKey = String(env.BITRIX_API_KEY || "").trim();
   const baseUrl = normalizeBaseUrl(env.BITRIX_API_BASE_URL);
   const portalDomain = normalizePortalDomain(env.BITRIX_PORTAL_DOMAIN);
+  const vibeAppKey = String(env.VIBE_APP_KEY || "").trim();
   const requestedPort = Number(env.PORT);
   const port = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65_535 ? requestedPort : 3000;
   const requestedTimeout = Number(env.PORTAL_TIMEOUT_MS);
   const portalTimeoutMs = Number.isFinite(requestedTimeout) && requestedTimeout > 0 ? requestedTimeout : 180_000;
-  const allowOwnerMode = String(env.ALLOW_OWNER_MODE || "").trim().toLowerCase() === "true";
+  // Owner mode lets the server answer portal queries with its own app key when the
+  // gateway did not pass a visitor session (direct app URL, Code-tab preview).
+  // It stays on unless explicitly disabled: a strict deployment sets
+  // ALLOW_OWNER_MODE=false and then requires X-Vibe-Authorization.
+  const allowOwnerMode = String(env.ALLOW_OWNER_MODE ?? "").trim().toLowerCase() !== "false";
 
   return {
     apiKey,
+    vibeAppKey,
     baseUrl,
     portalDomain,
     port,
     portalTimeoutMs,
     allowOwnerMode,
     keyPresent: Boolean(apiKey && baseUrl),
+    perUserReady: Boolean(vibeAppKey && baseUrl),
   };
 }
