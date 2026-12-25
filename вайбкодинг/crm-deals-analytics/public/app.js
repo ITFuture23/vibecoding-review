@@ -12,6 +12,17 @@ import {
 
 const STAGE_PALETTE = ["#d4af37", "#9a7415", "#2a2e35", "#b8962e", "#6b7280", "#e1bf48", "#7b8190", "#111317"];
 const PERIOD_PRESETS = new Set(["today", "7d", "30d", "custom"]);
+const ACCESS_ERROR_KINDS = new Set([
+  "auth_required",
+  "session_expired",
+  "denied",
+  "forbidden",
+  "access_denied",
+  "scope_denied",
+  "no_portal_access",
+  "tariff",
+  "read_only_key",
+]);
 
 const state = {
   meta: null,
@@ -329,9 +340,9 @@ function showError(payload) {
       title: "Доступ от имени сотрудника не настроен",
       hint: "Сообщите администратору приложения: для работы с правами CRM нужен ключ авторизации приложения.",
     },
-    owner_only: {
-      title: "Адрес доступен только владельцу ключа",
-      hint: "Откройте приложение из левого меню Битрикс24 — так оно работает от имени вашей учётной записи.",
+    aggregation_limit: {
+      title: "Слишком много сделок для отчёта",
+      hint: "Выберите более короткий период, одну воронку или одного ответственного.",
     },
     scope_denied: {
       title: "Недостаточно прав приложения",
@@ -463,15 +474,15 @@ async function loadAnalytics({ force = false, polling = false } = {}) {
     state.lastStatus = response.status;
 
     if (response.status === 202) {
-      if (!state.data) showLoadingState(payload.error || "Данные ещё загружаются. Портал отвечает медленно, подождите.");
-      else showNotice(payload.error || "Данные ещё загружаются. Портал отвечает медленно, подождите.", "info");
+      if (state.data) clearReport({ resetFilters: false });
+      showLoadingState(payload?.error);
       setBusy(true);
       schedulePoll();
       return;
     }
 
     if (!response.ok) {
-      handleFailure(payload);
+      handleFailure(payload, response.status);
       return;
     }
 
@@ -492,9 +503,69 @@ async function loadAnalytics({ force = false, polling = false } = {}) {
   }
 }
 
-function handleFailure(payload) {
+function isAccessFailure(payload, status) {
+  if (status === 401 || status === 403) return true;
+  return ACCESS_ERROR_KINDS.has(payload?.kind);
+}
+
+function clearReport({ resetFilters = true } = {}) {
+  state.data = null;
+  state.funnelScope = "";
+  state.collapsedFunnels = new Set();
+
+  clear(els.dealsBody);
+  clear(els.funnelChart);
+  clear(els.chartStage);
+  clear(els.kpiOpenCurrencies);
+  clear(els.kpiWonCurrencies);
+  clear(els.kpiAvgCurrencies);
+  els.kpiOpenAmount.textContent = "—";
+  els.kpiOpenMeta.textContent = "—";
+  els.kpiWonCount.textContent = "—";
+  els.kpiWonMeta.textContent = "—";
+  els.kpiAvgAmount.textContent = "—";
+  els.kpiAvgMeta.textContent = "—";
+  els.funnelMeta.textContent = "—";
+  els.dealsMeta.textContent = "—";
+  els.chartConclusion.hidden = true;
+  els.chartConclusionText.textContent = "";
+  els.updatedLabel.textContent = "Данные ещё не загружены";
+
+  if (resetFilters) {
+    state.categoriesSignature = "";
+    state.employeesSignature = "";
+    state.filters.assigned = "all";
+    state.filters.categoryId = "all";
+    clear(els.funnelSelect);
+    els.funnelSelect.append(new Option("Все воронки", "all"));
+    clear(els.assignedSelect);
+    els.assignedSelect.append(new Option("Все доступные", "all"));
+    els.assignedSelect.append(new Option("Только мои", "me"));
+    els.assignedSelect.value = "all";
+  }
+
+  els.userChip.hidden = true;
+  els.userChip.removeAttribute("title");
+  els.userInitials.textContent = "";
+  els.userName.textContent = "";
+  els.userAvatar.onerror = null;
+  els.userAvatar.removeAttribute("src");
+  els.userAvatar.hidden = true;
+  clear(els.tooltip);
+  hideTooltip();
+  hideNotice();
+}
+
+function handleFailure(payload, status) {
   const message = payload?.error || "Не удалось получить данные из Битрикс24.";
-  if (state.data?.meta?.updatedAt) {
+  if (isAccessFailure(payload, status)) {
+    clearReport();
+    showError(payload || { kind: "portal_error", error: message });
+    setBusy(false);
+    stopPoll();
+    return;
+  }
+  if (state.data?.meta?.updatedAt && (status >= 500 || payload?.kind === "network")) {
     showNotice(
       `${message} Показаны данные от ${formatTime(state.data.meta.updatedAt, state.data.identity?.timeZone)}.`,
       "error",
@@ -504,6 +575,7 @@ function handleFailure(payload) {
     els.portalDot.classList.add("is-offline");
     return;
   }
+  clearReport({ resetFilters: false });
   showError(payload || { kind: "portal_error", error: message });
   setBusy(false);
   stopPoll();
@@ -866,8 +938,8 @@ function renderFunnelCharts(groups, data) {
   let chart;
   let conclusion;
   if (state.chartType === "line") {
-    chart = renderLineChart(data?.timeline);
-    conclusion = lineConclusion(data?.timeline);
+    chart = renderLineChart(data?.stageSeries);
+    conclusion = lineConclusion(data?.stageSeries);
   } else if (state.chartType === "pie") {
     chart = renderPieChart(groups);
     conclusion = pieConclusion(groups);
@@ -886,10 +958,6 @@ function svgNode(tag, attrs = {}, text) {
   for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
   if (text !== undefined && text !== null) node.textContent = String(text);
   return node;
-}
-
-function formatShortDate(date) {
-  return `${date.slice(8, 10)}.${date.slice(5, 7)}`;
 }
 
 function wrapLabel(value, limit = 14) {
@@ -973,15 +1041,15 @@ function renderBarChart(groups) {
   return svg;
 }
 
-function renderLineChart(timeline) {
-  const points = lineSeries(timeline);
+function renderLineChart(series) {
+  const points = lineSeries(series);
   if (points.length === 0) {
-    return make("div", "inline-empty chart-empty", "Данные по дням не загружены.");
+    return make("div", "inline-empty chart-empty", "Данные по стадиям не загружены.");
   }
 
   const width = 720;
   const height = 300;
-  const margin = { top: 24, right: 16, bottom: 52, left: 44 };
+  const margin = { top: 24, right: 16, bottom: 64, left: 44 };
   const plotW = width - margin.left - margin.right;
   const plotH = height - margin.top - margin.bottom;
   const max = Math.max(1, ...points.map((point) => point.value));
@@ -989,9 +1057,9 @@ function renderLineChart(timeline) {
   const svg = svgNode("svg", {
     viewBox: `0 0 ${width} ${height}`,
     role: "img",
-    "aria-label": "Линейная диаграмма: динамика числа сделок по дням",
+    "aria-label": "Линейная диаграмма: число сделок по стадиям",
   });
-  svg.append(svgNode("title", {}, "Динамика числа сделок по дням"));
+  svg.append(svgNode("title", {}, "Число сделок по стадиям"));
 
   for (const ratio of [0, 0.25, 0.5, 0.75, 1]) {
     const y = margin.top + plotH - plotH * ratio;
@@ -1020,23 +1088,27 @@ function renderLineChart(timeline) {
 
   for (const [index, point] of points.entries()) {
     const dot = svgNode("circle", { cx: x(index), cy: y(point.value), r: 2.6, class: "chart-dot" });
-    dot.append(svgNode("title", {}, `${formatShortDate(point.date)}: ${formatNumber(point.value)}`));
+    dot.append(svgNode("title", {}, `${point.label}: ${formatNumber(point.value)}`));
     svg.append(dot);
   }
 
-  const tickCount = Math.min(6, points.length);
-  const tickIndexes = new Set();
-  for (let index = 0; index < tickCount; index += 1) {
-    tickIndexes.add(Math.round((index / Math.max(1, tickCount - 1)) * (points.length - 1)));
-  }
-  for (const index of tickIndexes) {
-    svg.append(
-      svgNode(
-        "text",
-        { x: x(index), y: margin.top + plotH + 20, class: "chart-axis-label", "text-anchor": "middle" },
-        formatShortDate(points[index].date),
-      ),
-    );
+  const step = Math.max(1, Math.ceil(points.length / 6));
+  for (const [index, point] of points.entries()) {
+    if (index % step !== 0 && index !== points.length - 1) continue;
+    wrapLabel(point.label, 12).forEach((line, lineIndex) => {
+      svg.append(
+        svgNode(
+          "text",
+          {
+            x: x(index),
+            y: margin.top + plotH + 18 + lineIndex * 12,
+            class: "chart-axis-label",
+            "text-anchor": "middle",
+          },
+          line,
+        ),
+      );
+    });
   }
   return svg;
 }
@@ -1242,11 +1314,11 @@ function renderNoticeFromData(data) {
     const suffix = meta.updatedAt
       ? ` Показаны данные от ${formatTime(meta.updatedAt, data?.identity?.timeZone)}.`
       : "";
-    showNotice(`${meta.warning}${suffix}`, "error");
-  } else if (meta.truncated) {
-    showNotice("Выборка сделок ограничена. Сузьте период или воронку, чтобы увидеть полную картину.", "warning");
+    showNotice([`${meta.warning}${suffix}`, ...messages].join(" "), "error");
   } else if (messages.length > 0) {
     showNotice(messages.join(" "), "warning");
+  } else if (meta.truncated) {
+    showNotice("Выборка сделок ограничена. Сузьте период или воронку, чтобы увидеть полную картину.", "warning");
   } else {
     hideNotice();
   }

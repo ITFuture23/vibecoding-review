@@ -6,7 +6,9 @@
   "description": "Bitrix24 CRM deals analytics dashboard",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "preview": "node scripts/visual-server.js",
+    "review:info": "node scripts/review-info.js"
   },
   "engines": {
     "node": ">=20"

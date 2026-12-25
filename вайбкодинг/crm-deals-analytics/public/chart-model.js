@@ -38,13 +38,13 @@ export function pieSeries(groups) {
   };
 }
 
-export function lineSeries(timeline) {
-  return (Array.isArray(timeline) ? timeline : [])
+export function lineSeries(series) {
+  return (Array.isArray(series) ? series : [])
     .map((point) => ({
-      date: String(point?.date || ""),
+      label: String(point?.label || point?.name || "").trim(),
       value: Number(point?.count) || 0,
     }))
-    .filter((point) => /^\d{4}-\d{2}-\d{2}$/.test(point.date));
+    .filter((point) => point.label);
 }
 
 function dealWord(value) {
@@ -68,10 +68,6 @@ function formatPercent(value) {
   return `${String(Math.round(number * 10) / 10).replace(".", ",")}%`;
 }
 
-function shortDate(date) {
-  return `${date.slice(8, 10)}.${date.slice(5, 7)}`;
-}
-
 export function barConclusion(groups) {
   const rows = barSeries(groups).filter((row) => row.value > 0);
   if (rows.length === 0) return "За выбранный период сделок нет.";
@@ -82,26 +78,15 @@ export function barConclusion(groups) {
   return `Лидер — «${top.label}»: ${deals(top.value)}. Замыкает «${last.label}»: ${deals(last.value)}.`;
 }
 
-export function lineConclusion(timeline) {
-  const points = lineSeries(timeline);
+export function lineConclusion(series) {
+  const points = lineSeries(series);
   const total = points.reduce((sum, point) => sum + point.value, 0);
   if (total === 0) return "За выбранный период сделок нет.";
 
   const peak = points.reduce((best, point) => (point.value > best.value ? point : best), points[0]);
-  if (points.length === 1) return `Пик — ${shortDate(peak.date)}: ${deals(peak.value)}.`;
-
-  const average = total / points.length;
-  const half = Math.floor(points.length / 2);
-  const first = points.slice(0, half).reduce((sum, point) => sum + point.value, 0);
-  const second = points.slice(half).reduce((sum, point) => sum + point.value, 0);
-  const trend =
-    second > first
-      ? "во второй половине периода активность выше"
-      : second < first
-        ? "во второй половине периода активность ниже"
-        : "активность в периоде ровная";
-  const averageText = average.toFixed(1).replace(".", ",");
-  return `Пик — ${shortDate(peak.date)}: ${deals(peak.value)}. В среднем ${averageText} ${dealWord(average)} в день; ${trend}.`;
+  if (points.length === 1) return `Все ${deals(peak.value)} — на стадии «${peak.label}».`;
+  const low = points.reduce((worst, point) => (point.value < worst.value ? point : worst), points[0]);
+  return `Больше всего сделок на стадии «${peak.label}»: ${deals(peak.value)}. Меньше всего — на стадии «${low.label}»: ${deals(low.value)}.`;
 }
 
 export function pieConclusion(groups) {

@@ -1,4 +1,4 @@
-const DEFAULT_SELECT = [
+const RECENT_SELECT = [
   "id",
   "title",
   "amount",
@@ -8,8 +8,6 @@ const DEFAULT_SELECT = [
   "categoryId",
   "assignedById",
   "createdAt",
-  "closedAt",
-  "closed",
 ];
 
 const CRM_PATH_PREFIXES = ["/deals", "/categories", "/statuses", "/deal-categories"];
@@ -36,6 +34,7 @@ const KIND_BY_CODE = new Map([
   ["B24_TARIFF_RESTRICTION", "tariff"],
   ["TIMEOUT", "timeout"],
   ["UNREACHABLE", "unreachable"],
+  ["AGGREGATION_LIMIT_EXCEEDED", "aggregation_limit"],
 ]);
 
 const SESSION_CODES = new Set([
@@ -48,6 +47,7 @@ const SESSION_CODES = new Set([
 
 export const HTTP_BY_KIND = {
   no_key: 503,
+  auth_required: 401,
   per_user_unavailable: 503,
   session_expired: 401,
   timeout: 504,
@@ -61,7 +61,7 @@ export const HTTP_BY_KIND = {
   access_denied: 403,
   tariff: 403,
   forbidden: 403,
-  owner_only: 403,
+  aggregation_limit: 422,
   invalid_filters: 400,
   loading: 202,
 };
@@ -82,7 +82,9 @@ export const TEXT_BY_KIND = {
   access_denied: "Битрикс24 отказал в доступе: у сотрудника, от имени которого работает приложение, нет прав на эти данные.",
   tariff: "Тариф портала Битрикс24 не включает эту возможность.",
   forbidden: "Платформа VibeCode отказала в доступе к данным портала.",
-  owner_only: "Этот адрес доступен только владельцу ключа. Откройте приложение из левого меню Битрикс24.",
+  auth_required: "Войдите в Битрикс24, чтобы открыть аналитику.",
+  aggregation_limit:
+    "Слишком большой объём сделок для расчёта: портал не смог агрегировать выборку. Сузьте период или воронку.",
   portal_error: "Портал вернул ошибку при запросе данных.",
 };
 
@@ -207,7 +209,9 @@ export function createPortalClient({
       }
     }
 
-    const readOnly = method === "GET" || (method === "POST" && pathname.endsWith("/search"));
+    const readOnly =
+      method === "GET" ||
+      (method === "POST" && (pathname.endsWith("/search") || pathname.endsWith("/aggregate")));
     const mayRetry = retry !== false && readOnly;
     let attempts = mayRetry ? 2 : 1;
     let forceCrmV2 = isCrmPath(pathname);
@@ -219,6 +223,7 @@ export function createPortalClient({
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const startedAt = Date.now();
       let response;
+      let text;
       try {
         response = await fetchImpl(url.href, {
           method,
@@ -231,8 +236,14 @@ export function createPortalClient({
           },
           ...(body ? { body: JSON.stringify(body) } : {}),
           signal: controller.signal,
+          redirect: "error",
         });
+        text = await response.text();
       } catch (error) {
+        // A broken error body must not turn a known refusal into a retryable timeout.
+        if (response?.status === 401 || response?.status === 403) {
+          throw toPortalError(response.status, null);
+        }
         lastNetworkError =
           error?.name === "AbortError"
             ? new PortalError("timeout", `${pathname} timed out after ${Date.now() - startedAt}ms`)
@@ -246,7 +257,6 @@ export function createPortalClient({
         clearTimeout(timer);
       }
 
-      const text = await response.text();
       let data = null;
       try {
         data = text ? JSON.parse(text) : null;
@@ -259,7 +269,7 @@ export function createPortalClient({
           hasAuthorization: Boolean(bearer),
           baseUrl: base,
         });
-        if (!usedCrmFallback && readOnly && portalError.code === "CRM_V3_UNSUPPORTED") {
+        if (response.status === 422 && !usedCrmFallback && readOnly && portalError.code === "CRM_V3_UNSUPPORTED") {
           usedCrmFallback = true;
           forceCrmV2 = true;
           attempts = Math.max(attempts, attempt + 2);
@@ -272,7 +282,10 @@ export function createPortalClient({
         throw portalError;
       }
 
-      logger.info?.(`[portal] ${method} ${pathname} -> ${response.status} in ${Date.now() - startedAt}ms`);
+      if (process.env.DEBUG === "true") {
+        const route = pathname.replace(/\/\d+$/, "/:id");
+        logger.debug?.(`[portal] ${method} ${route} -> ${response.status} in ${Date.now() - startedAt}ms`);
+      }
       const payload = data && typeof data === "object" && "data" in data ? data.data : data;
       const meta = data && typeof data === "object" && data.meta ? data.meta : null;
       return { data: payload, meta };
@@ -281,57 +294,48 @@ export function createPortalClient({
     throw lastNetworkError || new PortalError("portal_error", "portal request failed");
   }
 
-  async function fetchAllDeals(filter, { pageSize = 500, maxRecords = 50_000, select = DEFAULT_SELECT } = {}) {
-    const deals = [];
-    let offset = 0;
-    let pages = 0;
-    let total = null;
-    let truncated = false;
+  // Aggregated report data: the portal counts and sums the filtered deals itself,
+  // so the app never pulls the whole selection and never paginates past the offset limit.
+  async function aggregateDeals(filter, { groupBy, aggregate } = {}) {
+    const body = {
+      filter: filter || {},
+      aggregate:
+        Array.isArray(aggregate) && aggregate.length > 0
+          ? aggregate
+          : [
+              { field: "*", function: "count" },
+              { field: "amount", function: "sum" },
+            ],
+    };
+    if (groupBy !== undefined && groupBy !== null) body.groupBy = groupBy;
 
-    while (true) {
-      const body = {
-        filter: filter || {},
-        sort: { createdAt: "desc" },
-        limit: pageSize,
-        offset,
-        withTotal: true,
-      };
-      if (Array.isArray(select) && select.length > 0) body.select = select;
-
-      const { data, meta } = await request("/deals/search", { method: "POST", body });
-      const rows = Array.isArray(data) ? data : [];
-      pages += 1;
-      if (meta && Number.isFinite(Number(meta.total))) total = Number(meta.total);
-
-      if (rows.length === 0) {
-        if (meta?.hasMore) {
-          throw new PortalError("portal_error", "pagination returned an empty page while hasMore=true");
-        }
-        break;
-      }
-
-      for (const row of rows) {
-        if (deals.length >= maxRecords) {
-          truncated = true;
-          break;
-        }
-        deals.push(normalizeDeal(row));
-      }
-
-      if (truncated) break;
-      if (deals.length >= maxRecords && meta?.hasMore !== false) {
-        truncated = true;
-        break;
-      }
-      if (meta?.hasMore === false) break;
-      if (meta?.hasMore === undefined && rows.length < pageSize) break;
-      if (offset > 1_000_000) {
-        throw new PortalError("portal_error", "pagination offset limit exceeded");
-      }
-      offset += rows.length;
+    const { data, meta } = await request("/deals/aggregate", { method: "POST", body });
+    if (!Array.isArray(data?.groups)) {
+      throw new PortalError("portal_error", "missing aggregate groups");
     }
+    const rows = data.groups;
+    const aggregateMeta = data?.meta && typeof data.meta === "object" ? data.meta : meta || {};
+    return {
+      groups: rows,
+      count: Number(data?.count) || 0,
+      truncated: Boolean(data.truncated || aggregateMeta.truncated || aggregateMeta.groupsTruncated),
+      meta: aggregateMeta,
+    };
+  }
 
-    return { deals, pages, total, truncated };
+  // The recent-deals table only needs one bounded page with the fields it shows.
+  async function fetchRecentDeals(filter, { limit = 20, select = RECENT_SELECT } = {}) {
+    const size = Number(limit);
+    const body = {
+      filter: filter || {},
+      sort: { createdAt: "desc" },
+      limit: Number.isFinite(size) && size > 0 ? Math.min(50, Math.floor(size)) : 20,
+    };
+    if (Array.isArray(select) && select.length > 0) body.select = select;
+
+    const { data } = await request("/deals/search", { method: "POST", body });
+    if (!Array.isArray(data)) throw new PortalError("portal_error", "missing recent deals");
+    return data.slice(0, body.limit).map(normalizeDeal);
   }
 
   async function fetchStages(categoryId) {
@@ -366,7 +370,7 @@ export function createPortalClient({
       const { data } = await request("/categories/2", { params: { limit: 100 } });
       if (Array.isArray(data)) return data;
     } catch (error) {
-      if (!(error instanceof PortalError) || (error.code !== "ROUTE_NOT_FOUND" && error.status !== 404)) {
+      if (!(error instanceof PortalError) || error.status !== 404) {
         throw error;
       }
     }
@@ -418,7 +422,8 @@ export function createPortalClient({
 
   return {
     request,
-    fetchAllDeals,
+    aggregateDeals,
+    fetchRecentDeals,
     fetchStages,
     fetchCategories,
     fetchUsers,

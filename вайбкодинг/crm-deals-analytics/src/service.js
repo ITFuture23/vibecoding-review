@@ -9,6 +9,43 @@ const LIMITS = [10, 15, 20];
 const IDENTITY_TTL_MS = 10 * 60_000;
 const ERROR_RETRY_MS = 5000;
 
+function errorStatus(error) {
+  // The actual refusal takes precedence over code mappings (e.g. MISSING_API_KEY).
+  if (error?.status === 401 || error?.status === 403) return error.status;
+  return HTTP_BY_KIND[error?.kind] || 502;
+}
+
+function isAccessError(error) {
+  const status = errorStatus(error);
+  return status === 401 || status === 403;
+}
+
+function temporaryFailure(error) {
+  if (isAccessError(error) || error?.kind === "aggregation_limit") return false;
+  return error?.kind === "timeout" || error?.kind === "unreachable" ||
+    (error?.status >= 500 && error.status < 600);
+}
+
+// Reject immediately on denial. A faster transient failure must wait for the other
+// reads, otherwise a later 401/403 would never reach the session invalidation path.
+async function readReport(tasks) {
+  const results = await Promise.all(tasks.map(async (task) => {
+    try {
+      return { value: await task() };
+    } catch (error) {
+      if (isAccessError(error)) throw error;
+      return { error };
+    }
+  }));
+  const failures = results.filter((result) => "error" in result);
+  if (failures.length) {
+    const failure = failures.find(({ error }) => error?.kind === "aggregation_limit")
+      || failures.find(({ error }) => !temporaryFailure(error)) || failures[0];
+    throw failure.error;
+  }
+  return results.map(({ value }) => value);
+}
+
 export class InvalidFiltersError extends Error {
   constructor(message) {
     super(message);
@@ -131,79 +168,48 @@ export function createAnalyticsService({
   const analyticsTtlMs = Number(config.analyticsTtlMs ?? 45_000);
   const dictionariesTtlMs = Number(config.dictionariesTtlMs ?? 10 * 60_000);
   const usersTtlMs = Number(config.usersTtlMs ?? 10 * 60_000);
-  const maxDeals = Number(config.maxDeals ?? 50_000);
-
   const entries = new Map();
-  const identities = new Map();
-  const dictionaries = new Map();
-  const usersCache = new Map();
+  const visitorCaches = new Map();
 
-  function visitorKey(visitor) {
-    return visitor?.authorization
-      ? `token:${hashToken(visitor.authorization)}`
-      : `owner:${String(visitor?.userId || "anon")}`;
+  function cacheFor(key) {
+    // Each build captures this object once. After a purge late writes land only
+    // in the detached object, never in the next session's dictionaries.
+    const cache = visitorCaches.get(key) || {};
+    visitorCaches.delete(key);
+    visitorCaches.set(key, cache);
+    if (visitorCaches.size > 40) visitorCaches.delete(visitorCaches.keys().next().value);
+    return cache;
   }
 
-  function clientFor(visitor) {
-    const client = clientFactory(visitor || {});
-    if (!client) throw new PortalError("portal_error", "portal client is unavailable");
-    return client;
-  }
-
-  async function getIdentity(client, visitor) {
-    const key = visitorKey(visitor);
-    const cached = identities.get(key);
+  async function getIdentity(client, visitor, cache) {
+    const cached = cache.identity;
     if (cached && now().getTime() - cached.at < IDENTITY_TTL_MS) return cached.identity;
 
-    let identity;
-    if (visitor?.authorization) {
-      const me = await client.fetchMe();
-      const current = me?.currentUser;
-      if (!current) {
-        throw new PortalError("session_expired", "visitor session has no current user");
-      }
-      const rawId = String(current.bitrixUserId ?? "").trim();
-      if (!/^\d+$/.test(rawId)) {
-        throw new PortalError("session_expired", "visitor session has no numeric Bitrix24 user id");
-      }
-      let profile = null;
-      try {
-        profile = await client.fetchUsersMe();
-      } catch {
-        // The portal session is still valid; the profile only enriches the access label.
-      }
-      identity = {
-        userId: Number(rawId),
-        name:
-          displayName(profile) ||
-          String(current.name || current.fullName || visitor.name || "").trim(),
-        avatarUrl: avatarOf(profile) || avatarOf(current),
-        timeZone: normalizeTimeZone(profile?.timeZone || current.timeZone || visitor.timeZone || "Europe/Moscow"),
-        mode: "visitor",
-        isAdmin: adminFlag(profile?.isAdmin, current?.isAdmin, current?.admin),
-      };
-    } else {
-      const me = await client.fetchUsersMe();
-      const userId = Number(me?.id);
-      if (!Number.isInteger(userId) || userId <= 0) {
-        throw new PortalError("portal_error", "portal did not return the current user");
-      }
-      identity = {
-        userId,
-        name: displayName(me),
-        avatarUrl: avatarOf(me),
-        timeZone: normalizeTimeZone(me?.timeZone || "Europe/Moscow"),
-        mode: "owner",
-        isAdmin: adminFlag(me?.isAdmin, me?.admin),
-      };
+    const current = (await client.fetchMe())?.currentUser;
+    const rawId = String(current?.bitrixUserId ?? "").trim();
+    if (!/^\d+$/.test(rawId) || !Number.isSafeInteger(Number(rawId)) || Number(rawId) < 1) {
+      throw new PortalError("session_expired", "visitor session has no valid Bitrix24 user id");
     }
-
-    identities.set(key, { at: now().getTime(), identity });
+    let profile = null;
+    try {
+      profile = await client.fetchUsersMe();
+    } catch (error) {
+      if (isAccessError(error)) throw error;
+    }
+    const identity = {
+      userId: Number(rawId),
+      name: displayName(profile) || String(current.name || current.fullName || visitor.name || "").trim(),
+      avatarUrl: avatarOf(profile) || avatarOf(current),
+      timeZone: normalizeTimeZone(profile?.timeZone || current.timeZone || visitor.timeZone || "Europe/Moscow"),
+      mode: "visitor",
+      isAdmin: adminFlag(profile?.isAdmin, current?.isAdmin, current?.admin),
+    };
+    cache.identity = { at: now().getTime(), identity };
     return identity;
   }
 
-  async function getDictionaries(client, cacheKey) {
-    const cached = dictionaries.get(cacheKey);
+  async function getDictionaries(client, cache) {
+    const cached = cache.dictionaries;
     if (cached && now().getTime() - cached.at < dictionariesTtlMs) {
       return cached.value;
     }
@@ -222,7 +228,7 @@ export function createAnalyticsService({
         try {
           statusesByCategory[categoryId] = await client.fetchStages(categoryId);
         } catch (error) {
-          if (categoryId === 0) throw error;
+          if (isAccessError(error) || categoryId === 0) throw error;
           statusesByCategory[categoryId] = [];
           warnings.push(`Не удалось загрузить стадии воронки «${category.name || categoryId}».`);
         }
@@ -234,16 +240,10 @@ export function createAnalyticsService({
       }
 
       const value = { categories, statusesByCategory, stages, warnings };
-      dictionaries.set(cacheKey, { at: now().getTime(), value });
-      if (dictionaries.size > 40) {
-        const oldest = [...dictionaries.entries()]
-          .sort((left, right) => left[1].at - right[1].at)
-          .slice(0, dictionaries.size - 40);
-        for (const [key] of oldest) dictionaries.delete(key);
-      }
+      cache.dictionaries = { at: now().getTime(), value };
       return value;
     } catch (error) {
-      if (cached) {
+      if (cached && temporaryFailure(error)) {
         return {
           ...cached.value,
           warnings: [...cached.value.warnings, failureText(error)],
@@ -253,8 +253,8 @@ export function createAnalyticsService({
     }
   }
 
-  async function getUsers(client, cacheKey) {
-    const cached = usersCache.get(cacheKey);
+  async function getUsers(client, cache) {
+    const cached = cache.users;
     if (cached && now().getTime() - cached.at < usersTtlMs) {
       return cached.value;
     }
@@ -267,24 +267,19 @@ export function createAnalyticsService({
         if (Number.isInteger(id) && id > 0) map.set(id, user);
       }
       const value = { map, warning: null };
-      usersCache.set(cacheKey, { at: now().getTime(), value });
-      if (usersCache.size > 40) {
-        const oldest = [...usersCache.entries()]
-          .sort((left, right) => left[1].at - right[1].at)
-          .slice(0, usersCache.size - 40);
-        for (const [key] of oldest) usersCache.delete(key);
-      }
+      cache.users = { at: now().getTime(), value };
       return value;
     } catch (error) {
-      if (cached) {
+      if (isAccessError(error)) throw error;
+      if (cached && temporaryFailure(error)) {
         return { ...cached.value, warning: failureText(error) };
       }
       return { map: new Map(), warning: failureText(error) };
     }
   }
 
-  async function resolveUsers(client, ids, cacheKey) {
-    const base = await getUsers(client, cacheKey);
+  async function resolveUsers(client, ids, cache) {
+    const base = await getUsers(client, cache);
     const wanted = [...new Set(ids.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
     const map = new Map();
     for (const id of wanted) {
@@ -297,24 +292,30 @@ export function createAnalyticsService({
       try {
         const user = await client.fetchUser(userId);
         if (user) map.set(userId, user);
-      } catch {
-        // One unavailable profile must not break the dashboard.
+      } catch (error) {
+        if (isAccessError(error)) throw error;
       }
     }
 
     return { map, warning: base.warning };
   }
 
-  async function build(entry, { client, visitor, filters }) {
-    const identity = await getIdentity(client, visitor);
-    if (!visitor?.authorization && identity.mode === "owner") {
-      const rawVisitorId = String(visitor?.userId || "").trim();
-      if (rawVisitorId && (!/^\d+$/.test(rawVisitorId) || Number(rawVisitorId) !== identity.userId)) {
-        throw new PortalError("owner_only", "owner direct access is restricted to the key owner");
-      }
+  function purgeVisitor(key, denied) {
+    visitorCaches.delete(key);
+    for (const [cacheKey, entry] of entries) {
+      if (entry.key !== key) continue;
+      entry.data = null;
+      entry.at = 0;
+      if (entry !== denied) entries.delete(cacheKey);
     }
+  }
+
+  async function build({ visitor, filters }, cache) {
+    const client = clientFactory(visitor);
+    if (!client) throw new PortalError("portal_error", "portal client is unavailable");
+    const identity = await getIdentity(client, visitor, cache);
     const period = resolvePeriod(filters, now(), identity.timeZone);
-    const dictionary = await getDictionaries(client, visitorKey(visitor));
+    const dictionary = await getDictionaries(client, cache);
 
     const dealFilter = {
       createdAt: { $gte: period.fromIso, $lt: period.toIso },
@@ -323,25 +324,44 @@ export function createAnalyticsService({
     if (filters.assigned === "me") dealFilter.assignedById = identity.userId;
     else if (typeof filters.assigned === "number") dealFilter.assignedById = filters.assigned;
 
-    const dealsResult = await client.fetchAllDeals(dealFilter, { maxRecords: maxDeals });
-    const assignedIds = dealsResult.deals.map((deal) => Number(deal?.assignedById)).filter((id) => id > 0);
-    const resolvedUsers = await resolveUsers(client, assignedIds, visitorKey(visitor));
+    const [stageAggregate, assigneeAggregate, recentDeals] = await readReport([
+      () => client.aggregateDeals(dealFilter, {
+        groupBy: ["categoryId", "stageId", "stageSemanticId", "currency"],
+        aggregate: [
+          { field: "*", function: "count" },
+          { field: "amount", function: "sum" },
+        ],
+      }),
+      () => client.aggregateDeals(dealFilter, {
+        groupBy: "assignedById",
+        aggregate: [{ field: "*", function: "count" }],
+      }),
+      () => client.fetchRecentDeals(dealFilter, { limit: filters.limit }),
+    ]);
+    const assignedIds = [
+      ...(Array.isArray(assigneeAggregate?.groups) ? assigneeAggregate.groups : []).map((group) =>
+        Number(group?.assignedById),
+      ),
+      ...recentDeals.map((deal) => Number(deal?.assignedById)),
+    ].filter((id) => Number.isInteger(id) && id > 0);
+    const resolvedUsers = await resolveUsers(client, assignedIds, cache);
 
     const analytics = aggregateDeals({
-      deals: dealsResult.deals,
+      groups: Array.isArray(stageAggregate?.groups) ? stageAggregate.groups : [],
       stages: dictionary.stages,
       categories: dictionary.categories,
       period,
-      recentLimit: filters.limit,
+      recentDeals,
       usersById: resolvedUsers.map,
     });
 
     const messages = [...dictionary.warnings];
     if (resolvedUsers.warning) messages.push(resolvedUsers.warning);
-    if (dealsResult.truncated) {
-      messages.push(
-        `Выборка больше ${maxDeals.toLocaleString("ru-RU")} сделок: показаны не все записи. Сузьте период или воронку.`,
-      );
+    if (stageAggregate?.truncated) {
+      messages.push("Итоги по стадиям и показатели неполные. Сузьте период или выберите воронку.");
+    }
+    if (assigneeAggregate?.truncated) {
+      messages.push("Список ответственных неполный. Сузьте период или выберите воронку.");
     }
 
     const employees = [...resolvedUsers.map.values()]
@@ -358,7 +378,7 @@ export function createAnalyticsService({
         ? employees.find((employee) => employee.id === filters.assigned) || null
         : null;
 
-    entry.data = {
+    const data = {
       ...analytics,
       categories: sortCategories(dictionary.categories).map((category) => ({
         id: Number(category.id),
@@ -376,15 +396,8 @@ export function createAnalyticsService({
         isAdmin: identity.isAdmin,
       },
       access: {
-        source: identity.mode === "visitor" ? "bitrix24_user_session" : "app_key_owner",
-        mode:
-          filters.assigned === "me"
-            ? "self"
-            : typeof filters.assigned === "number"
-              ? "employee"
-              : identity.mode === "visitor"
-                ? "portal_acl"
-                : "owner_key",
+        source: "bitrix24_user_session",
+        mode: filters.assigned === "me" ? "self" : typeof filters.assigned === "number" ? "employee" : "portal_acl",
         userId: identity.userId,
         isAdmin: identity.isAdmin,
         assignedId: typeof filters.assigned === "number" ? filters.assigned : null,
@@ -401,83 +414,79 @@ export function createAnalyticsService({
         messages,
       },
     };
-    entry.at = now().getTime();
-    entry.error = null;
-    entry.errorAt = null;
-    entry.truncated = Boolean(dealsResult.truncated);
-    entry.pages = dealsResult.pages;
-    entry.totalDeals = dealsResult.total;
+    return {
+      data,
+      at: now().getTime(),
+      truncated: Boolean(stageAggregate?.truncated || assigneeAggregate?.truncated),
+      totalDeals: Number(stageAggregate?.count) || 0,
+    };
   }
 
   function startBuild(entry, context) {
-    if (entry.building) return entry.promise;
-
+    const { cacheKey } = context;
+    entry.error = null;
+    entry.errorAt = null;
     entry.building = true;
     entry.promise = (async () => {
       try {
-        await build(entry, context);
+        const result = await build(context, cacheFor(entry.key));
+        if (entries.get(cacheKey) === entry) Object.assign(entry, result);
       } catch (error) {
+        if (entries.get(cacheKey) !== entry) return;
         entry.error = {
           kind: error instanceof PortalError ? error.kind : error?.code === "INVALID_PERIOD" ? "invalid_filters" : "portal_error",
-          message: error?.message || "unknown error",
+          status: error?.status ?? null,
           code: error?.code ?? null,
-          userMessage: error?.userMessage ?? null,
+          userMessage: isAccessError(error) ? null : error?.userMessage ?? null,
           scope: error?.scope ?? null,
         };
         entry.errorAt = now().getTime();
-        logger.warn?.(
-          `[analytics] build failed: ${entry.error.kind}${entry.error.code ? ` (${entry.error.code})` : ""} — ${entry.error.message}`,
-        );
+        if (!temporaryFailure(entry.error)) {
+          entry.data = null;
+          entry.at = 0;
+          entry.totalDeals = null;
+          entry.truncated = false;
+        }
+        if (isAccessError(entry.error)) purgeVisitor(entry.key, entry);
+        logger.warn?.(`[analytics] build failed: ${entry.error.kind} (HTTP ${errorStatus(entry.error)})`);
       } finally {
         entry.building = false;
       }
-      return entry;
     })();
-
-    return entry.promise;
   }
 
   function responseFor(entry) {
+    const done = entry.promise || Promise.resolve();
+    if (entry.building) {
+      return {
+        status: 202,
+        body: { kind: "loading", error: "Загружаю данные из Битрикс24…", meta: { building: true } },
+        done,
+      };
+    }
+    if (entry.error && (!entry.data || !temporaryFailure(entry.error))) {
+      return {
+        status: errorStatus(entry.error),
+        body: {
+          error: failureText(entry.error),
+          kind: entry.error.kind,
+          code: entry.error.code,
+          meta: null,
+        },
+        done,
+      };
+    }
     const meta = {
       updatedAt: entry.at ? new Date(entry.at).toISOString() : null,
       ageMs: entry.at ? now().getTime() - entry.at : null,
       building: entry.building,
       warning: entry.error ? failureText(entry.error) : null,
       truncated: Boolean(entry.truncated),
-      pages: entry.pages ?? null,
+      pages: null,
       totalDeals: entry.totalDeals ?? null,
     };
 
-    if (entry.data) {
-      return {
-        status: 200,
-        body: { ...entry.data, meta },
-        done: entry.promise || Promise.resolve(entry),
-      };
-    }
-
-    if (entry.error) {
-      return {
-        status: HTTP_BY_KIND[entry.error.kind] || 502,
-        body: {
-          error: failureText(entry.error),
-          kind: entry.error.kind,
-          code: entry.error.code ?? null,
-          meta,
-        },
-        done: entry.promise || Promise.resolve(entry),
-      };
-    }
-
-    return {
-      status: 202,
-      body: {
-        error: "Данные ещё загружаются. Портал отвечает медленно, подождите.",
-        kind: "loading",
-        meta,
-      },
-      done: entry.promise || Promise.resolve(entry),
-    };
+    return { status: 200, body: { ...entry.data, meta }, done };
   }
 
   function evictEntries() {
@@ -492,6 +501,19 @@ export function createAnalyticsService({
   }
 
   function getAnalytics({ filters: rawFilters, visitor = {}, force = false } = {}) {
+    if (typeof visitor?.authorization !== "string" || !visitor.authorization.trim()) {
+      return {
+        status: HTTP_BY_KIND.auth_required,
+        body: {
+          error: failureText({ kind: "auth_required" }),
+          kind: "auth_required",
+          code: "AUTH_REQUIRED",
+          meta: null,
+        },
+        done: Promise.resolve(null),
+      };
+    }
+
     if (!keyPresent) {
       return {
         status: HTTP_BY_KIND.no_key,
@@ -512,10 +534,12 @@ export function createAnalyticsService({
       };
     }
 
-    const cacheKey = `${portalDomain || "portal"}|${visitorKey(visitor)}|${filterSignature(filters)}`;
+    const key = hashToken(visitor.authorization);
+    const cacheKey = `${key}|${filterSignature(filters)}`;
     let entry = entries.get(cacheKey);
     if (!entry) {
       entry = {
+        key,
         data: null,
         at: 0,
         error: null,
@@ -523,11 +547,9 @@ export function createAnalyticsService({
         building: false,
         promise: null,
         truncated: false,
-        pages: null,
         totalDeals: null,
       };
       entries.set(cacheKey, entry);
-      evictEntries();
     }
 
     const age = entry.at ? now().getTime() - entry.at : Number.POSITIVE_INFINITY;
@@ -535,18 +557,8 @@ export function createAnalyticsService({
     const errorCooldown = entry.errorAt ? now().getTime() - entry.errorAt < ERROR_RETRY_MS : false;
 
     if (needBuild && !entry.building && (force || !errorCooldown)) {
-      try {
-        startBuild(entry, { client: clientFor(visitor), visitor, filters });
-      } catch (error) {
-        entry.error = {
-          kind: error instanceof PortalError ? error.kind : "portal_error",
-          message: error?.message || "portal client error",
-          code: error?.code ?? null,
-          userMessage: error?.userMessage ?? null,
-          scope: error?.scope ?? null,
-        };
-        entry.errorAt = now().getTime();
-      }
+      startBuild(entry, { visitor, filters, cacheKey });
+      evictEntries();
     }
 
     return responseFor(entry);
@@ -580,9 +592,7 @@ export function createAnalyticsService({
     getHealth,
     clearCaches() {
       entries.clear();
-      identities.clear();
-      dictionaries.clear();
-      usersCache.clear();
+      visitorCaches.clear();
     },
   };
 }

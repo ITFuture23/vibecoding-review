@@ -99,20 +99,13 @@ function isDocumentRequest(req, url) {
   return req.method === "GET" && (url.pathname === "/" || url.pathname.endsWith(".html"));
 }
 
-function resolveVisitor(req) {
-  const headerVisitor = parseVisitor(req);
-  if (headerVisitor.authorization) return headerVisitor;
-  return getSessionVisitor(req) || headerVisitor;
-}
-
-export function createDefaultService(config) {
+export function createDefaultService(config, { now } = {}) {
   return createAnalyticsService({
     clientFactory: (visitor = {}) => {
-      const perUser = Boolean(visitor.authorization && config.vibeAppKey);
       return createPortalClient({
         baseUrl: config.baseUrl,
-        apiKey: perUser ? config.vibeAppKey : config.apiKey,
-        authorization: perUser ? visitor.authorization : "",
+        apiKey: config.vibeAppKey,
+        authorization: visitor.authorization,
         timeoutMs: config.portalTimeoutMs,
         logger: console,
       });
@@ -121,6 +114,7 @@ export function createDefaultService(config) {
       keyPresent: config.keyPresent,
       portalDomain: config.portalDomain,
     },
+    ...(typeof now === "function" ? { now } : {}),
     logger: console,
   });
 }
@@ -157,7 +151,7 @@ export function createAppServer({ service, config, publicDir = path.join(__dirna
           sendJson(res, 200, {
             ...service.getHealth(),
             baseConfigured: Boolean(config.baseUrl),
-            authRequired: config.allowOwnerMode === false,
+            authRequired: true,
             authenticated: Boolean(visitor.authorization),
             perUserReady: Boolean(config.vibeAppKey),
             version: APP_VERSION,
@@ -172,7 +166,7 @@ export function createAppServer({ service, config, publicDir = path.join(__dirna
             keyPresent: config.keyPresent !== false,
             baseConfigured: Boolean(config.baseUrl),
             auth: {
-              required: config.allowOwnerMode === false,
+              required: true,
               authenticated: Boolean(visitor.authorization),
               userId: /^\d+$/.test(String(visitor.userId || "")) ? Number(visitor.userId) : null,
               perUserReady: Boolean(config.vibeAppKey),
@@ -184,7 +178,16 @@ export function createAppServer({ service, config, publicDir = path.join(__dirna
 
         if (url.pathname === "/api/analytics") {
           if (req.method !== "GET") return methodNotAllowed(res);
-          if (!config.keyPresent) {
+          if (!visitor.authorization) {
+            sendJson(res, 401, {
+              error: failureText({ kind: "auth_required" }),
+              kind: "auth_required",
+              code: "AUTH_REQUIRED",
+              meta: null,
+            });
+            return;
+          }
+          if (!config.baseUrl) {
             sendJson(res, HTTP_BY_KIND.no_key, {
               error: failureText({ kind: "no_key" }),
               kind: "no_key",
@@ -194,21 +197,11 @@ export function createAppServer({ service, config, publicDir = path.join(__dirna
             return;
           }
 
-          if (visitor.authorization && !config.vibeAppKey) {
+          if (!config.vibeAppKey) {
             sendJson(res, HTTP_BY_KIND.per_user_unavailable, {
               error: failureText({ kind: "per_user_unavailable" }),
               kind: "per_user_unavailable",
               code: "VIBE_APP_KEY_MISSING",
-              meta: null,
-            });
-            return;
-          }
-
-          if (config.allowOwnerMode === false && !visitor.authorization) {
-            sendJson(res, 401, {
-              error: "Войдите в Битрикс24, чтобы открыть аналитику.",
-              kind: "auth_required",
-              code: "AUTH_REQUIRED",
               meta: null,
             });
             return;
@@ -242,7 +235,7 @@ export function createAppServer({ service, config, publicDir = path.join(__dirna
 
       await serveStatic(req, res, publicDir, url.pathname);
     } catch (error) {
-      console.error(`[server] ${req.method} ${url.pathname} failed: ${error?.message || "unknown error"}`);
+      console.error(`[server] ${req.method} request failed`);
       if (!res.headersSent) {
         sendJson(res, 500, { error: "Внутренняя ошибка приложения.", kind: "internal" });
       } else {
@@ -253,21 +246,13 @@ export function createAppServer({ service, config, publicDir = path.join(__dirna
 }
 
 async function main() {
-  const keyFromEnvironment = Boolean(process.env.BITRIX_API_KEY);
-  const envFile = loadEnvUpwards(__dirname);
+  loadEnvUpwards(__dirname);
   const config = getConfig(process.env);
 
   console.log(
-    config.keyPresent
-      ? `portal key loaded from ${keyFromEnvironment ? "the environment" : envFile}`
-      : `NO portal key: ${
-          envFile ? `${envFile} has no BITRIX_API_KEY` : "no .env found and none in the environment"
-        } — /api/* will report the missing key until it appears`,
-  );
-  console.log(
-    config.vibeAppKey
-      ? "per-user portal access: configured (VIBE_APP_KEY is set)"
-      : "per-user portal access: NOT configured — set VIBE_APP_KEY to read the portal as the signed-in employee",
+    config.perUserReady
+      ? "per-user portal access: configured"
+      : "per-user portal access: set VIBE_APP_KEY and BITRIX_API_BASE_URL",
   );
 
   const service = createDefaultService(config);

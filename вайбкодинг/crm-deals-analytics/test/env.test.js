@@ -18,7 +18,7 @@ test("invalid portal domain strings are rejected, not guessed", () => {
 
 test("config reports the key as present only with both key and base URL", () => {
   const full = getConfig({
-    BITRIX_API_KEY: "key",
+    VIBE_APP_KEY: "key",
     BITRIX_API_BASE_URL: "https://proxy.example/v1/",
     BITRIX_PORTAL_DOMAIN: "https://b24.example/",
     PORT: "3333",
@@ -30,15 +30,19 @@ test("config reports the key as present only with both key and base URL", () => 
   assert.equal(full.port, 3333);
   assert.equal(full.portalTimeoutMs, 120000);
 
-  assert.equal(getConfig({ BITRIX_API_KEY: "key" }).keyPresent, false);
+  assert.equal(getConfig({ VIBE_APP_KEY: "key" }).keyPresent, false);
   assert.equal(getConfig({ BITRIX_API_BASE_URL: "https://proxy.example/v1" }).keyPresent, false);
 });
 
-test("owner mode is allowed by default and can be disabled explicitly", () => {
-  assert.equal(getConfig({}).allowOwnerMode, true);
-  assert.equal(getConfig({ ALLOW_OWNER_MODE: "true" }).allowOwnerMode, true);
-  assert.equal(getConfig({ ALLOW_OWNER_MODE: "false" }).allowOwnerMode, false);
-  assert.equal(getConfig({ ALLOW_OWNER_MODE: " FALSE " }).allowOwnerMode, false);
+test("legacy owner mode and personal keys are ignored", () => {
+  const cfg = getConfig({
+    BITRIX_API_BASE_URL: "https://proxy.example/v1",
+    BITRIX_API_KEY: "unused",
+    ALLOW_OWNER_MODE: "true",
+  });
+  assert.equal(cfg.keyPresent, false);
+  assert.equal(cfg.allowOwnerMode, undefined);
+  assert.equal(cfg.apiKey, undefined);
 });
 
 test("the per-user app key is trimmed and makes the per-user mode ready", () => {

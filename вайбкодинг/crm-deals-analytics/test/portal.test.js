@@ -9,6 +9,25 @@ import {
 
 const silent = { info() {}, warn() {}, error() {}, debug() {} };
 
+test("a broken response body cannot mask an HTTP denial", async () => {
+  const client = makeClient(async () => ({
+    status: 401,
+    ok: false,
+    async text() { throw new Error("interrupted"); },
+  }));
+  await assert.rejects(client.fetchMe(), error => error.status === 401);
+});
+
+test("a 403 must never trigger the legacy category fallback", async () => {
+  let attempts = 0;
+  const client = makeClient(async () => {
+    attempts++;
+    return jsonResponse({ error: { code: "ROUTE_NOT_FOUND" } }, 403);
+  });
+  await assert.rejects(client.fetchCategories(), error => error.status === 403);
+  assert.equal(attempts, 1);
+});
+
 function jsonResponse(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
     status,
@@ -179,49 +198,86 @@ test("a read is retried once on 429 with Retry-After", async () => {
   assert.deepEqual(result.data, []);
 });
 
-test("deal pagination follows meta.hasMore and offsets by actual row count", async () => {
-  const bodies = [];
-  const client = makeClient(async (_url, options) => {
-    const body = JSON.parse(options.body);
-    bodies.push(body);
-    if (body.offset === 0) {
-      return jsonResponse({
-        success: true,
-        data: [{ id: 1 }, { id: 2 }],
-        meta: { hasMore: true, total: 3 },
-      });
-    }
+test("report figures come from /deals/aggregate with groupBy and surface truncation", async () => {
+  let captured = null;
+  const client = makeClient(async (url, options) => {
+    captured = { url, body: JSON.parse(options.body), headers: options.headers };
     return jsonResponse({
       success: true,
-      data: [{ id: 3 }],
-      meta: { hasMore: false, total: 3 },
+      data: {
+        count: 3,
+        groups: [
+          {
+            categoryId: 0,
+            stageId: "NEW",
+            stageSemanticId: "P",
+            currency: "RUB",
+            count: 2,
+            aggregates: { amount: { sum: 300 } },
+          },
+        ],
+        meta: { totalRecords: 3, recordsProcessed: 3, truncated: true, groupTotal: 1, groupsTruncated: false },
+      },
     });
   });
 
-  const result = await client.fetchAllDeals({ createdAt: { $gte: "2026-12-01" } }, { pageSize: 2 });
-
-  assert.deepEqual(result.deals.map((deal) => deal.id), [1, 2, 3]);
-  assert.equal(result.pages, 2);
-  assert.equal(result.truncated, false);
-  assert.equal(bodies[0].offset, 0);
-  assert.equal(bodies[1].offset, 2);
-  assert.equal(bodies[0].sort.createdAt, "desc");
-  assert.equal(bodies[0].withTotal, true);
-});
-
-test("deal pagination reports truncation at the safety cap", async () => {
-  const client = makeClient(async () =>
-    jsonResponse({
-      success: true,
-      data: [{ id: 1 }, { id: 2 }],
-      meta: { hasMore: true, total: 99 },
-    }),
+  const result = await client.aggregateDeals(
+    { createdAt: { $gte: "2026-12-01" } },
+    {
+      groupBy: ["categoryId", "stageId", "stageSemanticId", "currency"],
+      aggregate: [
+        { field: "*", function: "count" },
+        { field: "amount", function: "sum" },
+      ],
+    },
   );
 
-  const result = await client.fetchAllDeals({}, { pageSize: 2, maxRecords: 2 });
-
-  assert.equal(result.deals.length, 2);
+  assert.match(captured.url, /\/deals\/aggregate$/);
+  assert.equal(captured.headers["X-Crm-Api"], "v2");
+  assert.deepEqual(captured.body.groupBy, ["categoryId", "stageId", "stageSemanticId", "currency"]);
+  assert.equal(captured.body.aggregate[0].field, "*");
+  assert.equal(captured.body.filter.createdAt.$gte, "2026-12-01");
+  assert.equal(result.groups.length, 1);
+  assert.equal(result.groups[0].count, 2);
+  assert.equal(result.count, 3);
   assert.equal(result.truncated, true);
+});
+
+test("an aggregation limit answer from the portal is typed as aggregation_limit", async () => {
+  const client = makeClient(async () =>
+    jsonResponse(
+      { success: false, error: { code: "AGGREGATION_LIMIT_EXCEEDED", message: "too many records" } },
+      422,
+    ),
+  );
+
+  await assert.rejects(
+    () => client.aggregateDeals({}, { groupBy: "stageId" }),
+    (error) => error.kind === "aggregation_limit" && error.status === 422,
+  );
+});
+
+test("recent deals are requested with one bounded page and a field projection", async () => {
+  let captured = null;
+  const client = makeClient(async (url, options) => {
+    captured = { url, body: JSON.parse(options.body) };
+    return jsonResponse({
+      success: true,
+      data: [{ id: 7, title: "Сделка", opportunity: 100, currencyId: "RUB", stageId: "NEW", categoryId: 0 }],
+    });
+  });
+
+  const deals = await client.fetchRecentDeals({ categoryId: 0 }, { limit: 15 });
+
+  assert.match(captured.url, /\/deals\/search$/);
+  assert.equal(captured.body.limit, 15);
+  assert.equal(captured.body.offset, undefined);
+  assert.equal(captured.body.sort.createdAt, "desc");
+  assert.ok(Array.isArray(captured.body.select));
+  assert.ok(!captured.body.select.includes("closedAt"));
+  assert.equal(deals.length, 1);
+  assert.equal(deals[0].amount, 100);
+  assert.equal(deals[0].currency, "RUB");
 });
 
 test("stage dictionaries use the DEAL_STAGE_N convention for additional funnels", async () => {

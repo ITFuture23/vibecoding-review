@@ -4,7 +4,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { createAppServer, createDefaultService } from "../server.js";
-import { createFakePortal } from "../test-support/fake-portal.js";
+import { createFakePortal, fixtureAuthorization } from "../test-support/fake-portal.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -32,11 +32,10 @@ async function createFixture(configOverrides = {}, portalOptions = {}) {
     portalDomain: "b24.example.test",
     portalTimeoutMs: 5000,
     keyPresent: true,
-    allowOwnerMode: false,
     ...configOverrides,
   };
   const app = createAppServer({
-    service: createDefaultService(config),
+    service: createDefaultService(config, { now: () => new Date("2026-12-07T09:30:00.000Z") }),
     config,
     publicDir: path.join(__dirname, "..", "public"),
   });
@@ -66,7 +65,7 @@ test("analytics requires a user session and the portal applies its ACL", async (
   assert.equal(anonymous.status, 401);
   assert.equal((await anonymous.json()).kind, "auth_required");
 
-  const userHeaders = { "X-Vibe-Authorization": "Bearer user-token" };
+  const userHeaders = { "X-Vibe-Authorization": fixtureAuthorization(42) };
   const user = await waitForAnalytics(fixture.base, userHeaders);
   assert.equal(user.response.status, 200);
   assert.equal(user.body.kpi.total.count, 6);
@@ -77,7 +76,7 @@ test("analytics requires a user session and the portal applies its ACL", async (
   assert.ok(user.body.recentDeals.every((deal) => deal.assignedId === 42));
   assert.deepEqual(user.body.employees.map((employee) => employee.id), [42]);
 
-  const managerHeaders = { "X-Vibe-Authorization": "Bearer manager-token" };
+  const managerHeaders = { "X-Vibe-Authorization": fixtureAuthorization(7) };
   const manager = await waitForAnalytics(fixture.base, managerHeaders);
   assert.equal(manager.response.status, 200);
   assert.equal(manager.body.kpi.total.count, 20);
@@ -99,7 +98,7 @@ test("the document session bridge authenticates subsequent API requests", async 
   const documentResponse = await fetch(`${fixture.base}/`, {
     headers: {
       Accept: "text/html",
-      "X-Vibe-Authorization": "Bearer user-token",
+      "X-Vibe-Authorization": fixtureAuthorization(42),
     },
   });
   assert.equal(documentResponse.status, 200);
@@ -113,7 +112,7 @@ test("the document session bridge authenticates subsequent API requests", async 
   assert.equal(analytics.body.kpi.total.count, 6);
 });
 
-test("without a gateway session the app answers from its own key when owner mode is allowed", async (context) => {
+test("legacy configuration cannot enable anonymous analytics", async (context) => {
   const fixture = await createFixture({ allowOwnerMode: true });
   context.after(async () => {
     await close(fixture.app);
@@ -121,12 +120,12 @@ test("without a gateway session the app answers from its own key when owner mode
   });
 
   const analytics = await waitForAnalytics(fixture.base, {});
-  assert.equal(analytics.response.status, 200);
-  assert.equal(analytics.body.identity.id, 42);
-  assert.equal(analytics.body.identity.mode, "owner");
-  assert.equal(analytics.body.access.mode, "owner_key");
-  assert.equal(analytics.body.access.source, "app_key_owner");
-  assert.equal(analytics.body.kpi.total.count, 20);
+  assert.equal(analytics.response.status, 401);
+  assert.equal(analytics.body.kind, "auth_required");
+  assert.equal(analytics.body.kpi, undefined);
+  const { auth } = await (await fetch(`${fixture.base}/api/meta`)).json();
+  assert.equal(auth.required, true);
+  assert.equal(auth.authenticated, false);
 });
 
 test("a visitor session without VIBE_APP_KEY is refused instead of falling back to the owner", async (context) => {
@@ -137,13 +136,13 @@ test("a visitor session without VIBE_APP_KEY is refused instead of falling back 
   });
 
   const response = await fetch(`${fixture.base}/api/analytics?preset=30d`, {
-    headers: { "X-Vibe-Authorization": "Bearer user-token" },
+    headers: { "X-Vibe-Authorization": fixtureAuthorization(42) },
   });
   assert.equal(response.status, 503);
   assert.equal((await response.json()).kind, "per_user_unavailable");
 });
 
-test("owner mode denies another employee opening the direct link", async (context) => {
+test("a user id without a session never enables direct access", async (context) => {
   const fixture = await createFixture({ allowOwnerMode: true });
   context.after(async () => {
     await close(fixture.app);
@@ -151,6 +150,6 @@ test("owner mode denies another employee opening the direct link", async (contex
   });
 
   const analytics = await waitForAnalytics(fixture.base, { "X-Vibe-User-Id": "7" });
-  assert.equal(analytics.response.status, 403);
-  assert.equal(analytics.body.kind, "owner_only");
+  assert.equal(analytics.response.status, 401);
+  assert.equal(analytics.body.kind, "auth_required");
 });

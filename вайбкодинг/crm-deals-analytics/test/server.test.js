@@ -4,17 +4,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createAppServer } from "../server.js";
+import { fixtureAuthorization } from "../test-support/fake-portal.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(__dirname, "fixtures", "static");
 const config = {
   keyPresent: true,
+  vibeAppKey: "fixture",
   baseUrl: "https://proxy.example/v1",
   apiKey: "test-key",
   portalDomain: "b24.example",
   port: 0,
 };
-
+const managerHeaders = { "X-Vibe-Authorization": fixtureAuthorization(7) };
+const readAsUser = (url) => fetch(url, { headers: managerHeaders });
 function stubService(overrides = {}) {
   return {
     getHealth: () => ({ ok: true, keyPresent: true, portalDomain: "b24.example" }),
@@ -75,11 +78,11 @@ test("analytics passes 202 and then 200 through to the browser", async () => {
   });
 
   await withServer(service, async (base) => {
-    const first = await fetch(`${base}/api/analytics?preset=today`);
+    const first = await readAsUser(`${base}/api/analytics?preset=today`);
     assert.equal(first.status, 202);
     assert.equal((await first.json()).kind, "loading");
 
-    const second = await fetch(`${base}/api/analytics?preset=today`);
+    const second = await readAsUser(`${base}/api/analytics?preset=today`);
     assert.equal(second.status, 200);
     assert.equal((await second.json()).kpi.open.count, 0);
   });
@@ -95,7 +98,7 @@ test("invalid custom periods are rejected before the service is called", async (
   });
 
   await withServer(service, async (base) => {
-    const response = await fetch(
+    const response = await readAsUser(
       `${base}/api/analytics?preset=custom&from=2026-12-10&to=2026-12-01`,
     );
     const body = await response.json();
@@ -115,7 +118,7 @@ test("filters and force are parsed and passed to the service", async () => {
   });
 
   await withServer(service, async (base) => {
-    const response = await fetch(
+    const response = await readAsUser(
       `${base}/api/analytics?preset=7d&categoryId=7&assigned=me&limit=15&force=1`,
     );
     assert.equal(response.status, 200);
@@ -193,7 +196,9 @@ test("a missing key yields a clear 503 without touching the portal", async () =>
   const { port } = server.address();
 
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/api/analytics?preset=today`);
+    const url = `http://127.0.0.1:${port}/api/analytics?preset=today`;
+    assert.equal((await fetch(url)).status, 401);
+    const response = await readAsUser(url);
     const body = await response.json();
     assert.equal(response.status, 503);
     assert.equal(body.kind, "no_key");

@@ -1,5 +1,3 @@
-import { addDays, todayInZone } from "./time.js";
-
 const DEFAULT_CATEGORY_NAME = "Основная воронка";
 const UNKNOWN_USER = "Пользователь не найден";
 const NO_ASSIGNEE = "Не назначен";
@@ -15,8 +13,8 @@ function money(value) {
   return Number.isFinite(number) ? round(number, 2) : 0;
 }
 
-function currencyOf(deal) {
-  const currency = typeof deal?.currency === "string" ? deal.currency.trim() : "";
+function currencyOf(row) {
+  const currency = typeof row?.currency === "string" ? row.currency.trim() : "";
   return currency || NO_CURRENCY;
 }
 
@@ -102,9 +100,9 @@ export function buildStageCatalog(categories, statusesByCategory) {
   );
 }
 
-function findStage(stageIndex, deal) {
-  const categoryId = Number.isFinite(Number(deal?.categoryId)) ? Number(deal.categoryId) : 0;
-  const stageId = String(deal?.stageId ?? "");
+function findStage(stageIndex, row) {
+  const categoryId = Number.isFinite(Number(row?.categoryId)) ? Number(row.categoryId) : 0;
+  const stageId = String(row?.stageId ?? "");
   const direct = stageIndex.get(stageKey(categoryId, stageId));
   if (direct) return direct;
 
@@ -126,31 +124,10 @@ function currencyArray(map) {
     .sort((left, right) => left.currency.localeCompare(right.currency, "ru"));
 }
 
-function buildTimeline(deals, period) {
-  const fromDate = period?.fromDate;
-  const toDate = period?.toDate;
-  if (typeof fromDate !== "string" || typeof toDate !== "string") return [];
-
-  const timeZone = period?.timeZone || "Europe/Moscow";
-  const counts = new Map();
-  for (const deal of Array.isArray(deals) ? deals : []) {
-    const createdAt = deal?.createdAt;
-    if (!createdAt) continue;
-    const date = new Date(createdAt);
-    if (Number.isNaN(date.getTime())) continue;
-    const day = todayInZone(date, timeZone);
-    counts.set(day, (counts.get(day) || 0) + 1);
-  }
-
-  const timeline = [];
-  let cursor = fromDate;
-  let guard = 0;
-  while (cursor <= toDate && guard < 3700) {
-    timeline.push({ date: cursor, count: counts.get(cursor) || 0 });
-    cursor = addDays(cursor, 1);
-    guard += 1;
-  }
-  return timeline;
+function groupAmount(group) {
+  const raw = group?.aggregates?.amount?.sum;
+  const number = Number(raw);
+  return Number.isFinite(number) ? number : 0;
 }
 
 function userFrom(usersById, userId) {
@@ -166,8 +143,17 @@ function userFrom(usersById, userId) {
   return fullName || String(user.fullName || "").trim() || UNKNOWN_USER;
 }
 
-export function aggregateDeals({ deals, stages, categories, period, recentLimit = 20, usersById = new Map() }) {
-  const dealList = Array.isArray(deals) ? deals : [];
+// Rows come from POST /deals/aggregate grouped by categoryId, stageId,
+// stageSemanticId and currency; recentDeals come from a bounded /deals/search.
+export function aggregateDeals({
+  groups,
+  stages,
+  categories,
+  period,
+  recentDeals = [],
+  usersById = new Map(),
+}) {
+  const groupList = Array.isArray(groups) ? groups : [];
   const stageList = Array.isArray(stages) ? stages : [];
   const stageIndex = new Map();
   const buckets = new Map();
@@ -186,21 +172,25 @@ export function aggregateDeals({ deals, stages, categories, period, recentLimit 
 
   const openSums = new Map();
   const wonSums = new Map();
+  const wonCounts = new Map();
+  const currencies = new Set();
   let openCount = 0;
   let wonCount = 0;
   let lostCount = 0;
+  let totalCount = 0;
 
-  for (const deal of dealList) {
-    const categoryId = Number.isFinite(Number(deal?.categoryId)) ? Number(deal.categoryId) : 0;
-    const categoryName =
-      categoryList(categories).find((category) => category.id === categoryId)?.name || `Воронка ${categoryId}`;
-    let stage = findStage(stageIndex, deal);
+  for (const group of groupList) {
+    const categoryId = Number.isFinite(Number(group?.categoryId)) ? Number(group.categoryId) : 0;
+    const stageId = String(group?.stageId ?? "");
+    const rowSemantics = ["S", "F", "P"].includes(group?.stageSemanticId) ? group.stageSemanticId : null;
+    let stage = findStage(stageIndex, { categoryId, stageId });
 
     if (!stage) {
-      const stageId = String(deal?.stageId ?? "");
       const key = stageKey(categoryId, stageId);
       stage = buckets.get(key);
       if (!stage) {
+        const categoryName =
+          categoryList(categories).find((category) => category.id === categoryId)?.name || `Воронка ${categoryId}`;
         stage = {
           key,
           categoryId,
@@ -209,7 +199,7 @@ export function aggregateDeals({ deals, stages, categories, period, recentLimit 
           stageId,
           name: stageId ? `Стадия ${stageId}` : "Без стадии",
           sort: 999_999,
-          semantics: ["S", "F", "P"].includes(deal?.stageSemanticId) ? deal.stageSemanticId : null,
+          semantics: rowSemantics,
           color: "#94a3b8",
           count: 0,
           sums: new Map(),
@@ -219,25 +209,29 @@ export function aggregateDeals({ deals, stages, categories, period, recentLimit 
         unknownStages.set(key, { stageId, categoryId, categoryName });
       }
     }
+    if (!stage.semantics && rowSemantics) stage.semantics = rowSemantics;
 
-    const amount = money(deal?.amount);
-    const currency = currencyOf(deal);
-    stage.count += 1;
+    const count = Math.max(0, Number(group?.count) || 0);
+    const amount = money(groupAmount(group));
+    const currency = currencyOf(group);
+    currencies.add(currency);
+    stage.count += count;
     addToCurrencyMap(stage.sums, currency, amount);
 
-    const semantics = stage.semantics || (["S", "F", "P"].includes(deal?.stageSemanticId) ? deal.stageSemanticId : null);
+    const semantics = stage.semantics || rowSemantics;
+    totalCount += count;
     if (semantics === "S") {
-      wonCount += 1;
+      wonCount += count;
       addToCurrencyMap(wonSums, currency, amount);
+      wonCounts.set(currency, (wonCounts.get(currency) || 0) + count);
     } else if (semantics === "F") {
-      lostCount += 1;
+      lostCount += count;
     } else {
-      openCount += 1;
+      openCount += count;
       addToCurrencyMap(openSums, currency, amount);
     }
   }
 
-  const totalCount = dealList.length;
   const stageRows = [...buckets.values()]
     .sort(
       (left, right) =>
@@ -262,18 +256,12 @@ export function aggregateDeals({ deals, stages, categories, period, recentLimit 
 
   const average = [];
   for (const { currency, amount } of currencyArray(wonSums)) {
-    const count = dealList.filter((deal) => {
-      const stage = findStage(stageIndex, deal);
-      const semantics =
-        stage?.semantics || (["S", "F", "P"].includes(deal?.stageSemanticId) ? deal.stageSemanticId : null);
-      return semantics === "S" && currencyOf(deal) === currency;
-    }).length;
+    const count = wonCounts.get(currency) || 0;
     if (count > 0) average.push({ currency, amount: round(amount / count, 2), count });
   }
 
-  const recentDeals = [...dealList]
+  const recentRows = [...(Array.isArray(recentDeals) ? recentDeals : [])]
     .sort((left, right) => String(right?.createdAt || "").localeCompare(String(left?.createdAt || "")))
-    .slice(0, Math.max(0, Number(recentLimit) || 0))
     .map((deal) => {
       const stage = findStage(stageIndex, deal);
       const assignedId = Number(deal?.assignedById) || 0;
@@ -294,6 +282,13 @@ export function aggregateDeals({ deals, stages, categories, period, recentLimit 
       };
     });
 
+  const stageSeries = stageRows.map((stage) => ({
+    key: stage.key,
+    label: stage.name,
+    categoryName: stage.categoryName,
+    count: stage.count,
+  }));
+
   return {
     period,
     kpi: {
@@ -304,13 +299,13 @@ export function aggregateDeals({ deals, stages, categories, period, recentLimit 
       total: { count: totalCount },
     },
     stages: stageRows,
-    recentDeals,
-    timeline: buildTimeline(dealList, period),
+    stageSeries,
+    recentDeals: recentRows,
     totals: {
       count: totalCount,
       stages: stageRows.length,
       funnels: categoryList(categories).length,
-      currencies: [...new Set(dealList.map(currencyOf))].sort((left, right) => left.localeCompare(right, "ru")),
+      currencies: [...currencies].sort((left, right) => left.localeCompare(right, "ru")),
     },
     warnings: {
       unknownStages: [...unknownStages.values()],

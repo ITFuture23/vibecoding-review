@@ -37,14 +37,14 @@ const groups = [
   },
 ];
 
-const timeline = [
-  { date: "2026-12-01", count: 1 },
-  { date: "2026-12-02", count: 2 },
-  { date: "2026-12-03", count: 1 },
-  { date: "2026-12-04", count: 3 },
-  { date: "2026-12-05", count: 5 },
-  { date: "2026-12-06", count: 4 },
-  { date: "2026-12-07", count: 4 },
+const stageSeries = [
+  { label: "Новая", count: 1 },
+  { label: "Подготовка", count: 2 },
+  { label: "В работе", count: 1 },
+  { label: "Переговоры", count: 3 },
+  { label: "Успех", count: 5 },
+  { label: "Провал", count: 4 },
+  { label: "Отказ", count: 4 },
 ];
 
 test("view and chart type values are normalized", () => {
@@ -76,9 +76,9 @@ test("bar and pie series use funnel counts and portal colors", () => {
   );
 });
 
-test("line series keeps dated points and chart conclusions are data-driven", () => {
+test("line series keeps stage points and chart conclusions are data-driven", () => {
   assert.deepEqual(
-    lineSeries(timeline).map((point) => point.value),
+    lineSeries(stageSeries).map((point) => point.value),
     [1, 2, 1, 3, 5, 4, 4],
   );
   assert.equal(
@@ -86,8 +86,8 @@ test("line series keeps dated points and chart conclusions are data-driven", () 
     "Лидер — «Квалификационная воронка»: 10 сделок. Замыкает «Продажа услуг»: 4 сделки.",
   );
   assert.equal(
-    lineConclusion(timeline),
-    "Пик — 05.12: 5 сделок. В среднем 2,9 сделки в день; во второй половине периода активность выше.",
+    lineConclusion(stageSeries),
+    "Больше всего сделок на стадии «Успех»: 5 сделок. Меньше всего — на стадии «Новая»: 1 сделка.",
   );
   assert.equal(
     pieConclusion(groups),
@@ -97,10 +97,10 @@ test("line series keeps dated points and chart conclusions are data-driven", () 
 
 test("empty data produces a clear conclusion", () => {
   const emptyGroups = groups.map((group) => ({ ...group, count: 0 }));
-  const emptyTimeline = timeline.map((point) => ({ ...point, count: 0 }));
+  const emptySeries = stageSeries.map((point) => ({ ...point, count: 0 }));
 
   assert.equal(barConclusion(emptyGroups), "За выбранный период сделок нет.");
-  assert.equal(lineConclusion(emptyTimeline), "За выбранный период сделок нет.");
+  assert.equal(lineConclusion(emptySeries), "За выбранный период сделок нет.");
   assert.equal(pieConclusion(emptyGroups), "За выбранный период сделок нет.");
   assert.match(chartGroupColor({ stages: [] }, 1), /^#[0-9a-f]{6}$/i);
 });
